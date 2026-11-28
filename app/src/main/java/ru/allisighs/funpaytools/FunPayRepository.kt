@@ -22,6 +22,7 @@ import java.util.concurrent.TimeUnit
 import com.google.gson.reflect.TypeToken
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -82,7 +83,7 @@ import java.util.regex.Pattern
 import kotlin.apply
 import kotlin.compareTo
 
-const val APP_VERSION = "1.4.1"
+const val APP_VERSION = "1.4.4"
 
 /** Заказы, по которым только что ушёл бонус за отзыв (общая на все экземпляры репозитория). */
 private val recentBonusOrders = HashMap<String, Long>()
@@ -2289,6 +2290,13 @@ ${if (reviewTextLine.isNotEmpty()) "$reviewTextLine\n" else ""}
      */
     suspend fun raiseAllLots() {
         if (!getSetting("raise_enabled")) return
+        // сервис и плагины могут позвать поднятие почти одновременно: второй вызов ждёт первый
+        raiseMutex.withLock { raiseAllLotsLocked() }
+    }
+
+    private val raiseMutex = kotlinx.coroutines.sync.Mutex()
+
+    private suspend fun raiseAllLotsLocked() {
 
         val rp = raisePrefs()
         val smartMode = isSmartRaiseEnabled()
@@ -2322,11 +2330,13 @@ ${if (reviewTextLine.isNotEmpty()) "$reviewTextLine\n" else ""}
             }
 
             val doc = Jsoup.parse(html)
+            var chipsCount = 0
             // gameId → (nodeIds, название игры)
             val games = linkedMapOf<Int, Pair<MutableList<Int>, String>>()
             for (div in doc.select("div.offer-list-title-container")) {
                 val link = div.select("h3 a").attr("href")
-                if (link.isBlank() || link.contains("/chips/")) continue
+                if (link.isBlank()) continue
+                if (link.contains("/chips/")) { chipsCount++; continue }
                 val nodeId = Regex("""/lots/(\d+)""").find(link)?.groupValues?.get(1)?.toIntOrNull() ?: continue
                 var gameId = div.attr("data-game-id").toIntOrNull()
                 if (gameId == null) gameId = nodeToGameMap[nodeId]
@@ -2343,6 +2353,7 @@ ${if (reviewTextLine.isNotEmpty()) "$reviewTextLine\n" else ""}
                 if (nodeId !in entry.first) entry.first.add(nodeId)
             }
 
+            if (chipsCount > 0) LogManager.addLogDebug("ℹ️ Поднятие: валюта ($chipsCount) не поднимается, у FunPay для неё нет поднятия")
             var raisedCount = 0
             var skippedCooldown = 0
 
@@ -2362,51 +2373,71 @@ ${if (reviewTextLine.isNotEmpty()) "$reviewTextLine\n" else ""}
                 var body = readBodySilent(resp)
                 if (resp.code() == 428) {
                     LogManager.addLog("⛔ Поднятие ($title): FunPay требует golden_seal (HTTP 428). Перезайдите в аккаунт через сайт.")
+                    SmartRaise.setCooldown(rp, gameId, 600L)
+                    continue
+                }
+                // перегрузка или лимит FunPay: повторяем позже, а не каждые 20 секунд
+                if (resp.code() == 403 || resp.code() == 429 || resp.code() >= 500) {
+                    val w = (try { JSONObject(body).optLong("wait", 0L) } catch (_: Exception) { 0L })
+                        .takeIf { it > 0 } ?: if (resp.code() == 429) 300L else 90L
+                    SmartRaise.setCooldown(rp, gameId, w)
+                    LogManager.addLog("⚠️ Поднятие ($title): FunPay ответил ${resp.code()}, повторю через ${w / 60} мин")
                     continue
                 }
                 var json = try { JSONObject(body) } catch (_: Exception) { null }
                 if (json == null) {
+                    SmartRaise.setCooldown(rp, gameId, 600L)
                     LogManager.addLog("❌ Поднятие ($title): неожиданный ответ HTTP ${resp.code()}")
                     continue
                 }
 
-                // FunPay просит выбрать разделы в модалке — берём ID оттуда и повторяем
-                if (json.has("modal") || (json.optString("url").isNotBlank() && !json.optBoolean("error"))) {
-                    val init = api.raiseLotInitial(cookie = getCookieString(), userAgent = userAgent, gameId = gameId, nodeId = nodeIds.first())
-                    val initJson = try { JSONObject(readBodySilent(init)) } catch (_: Exception) { JSONObject() }
-                    val modal = initJson.optString("modal")
-                    val ids = Regex("""value="(\d+)"""").findAll(modal).mapNotNull { it.groupValues[1].toIntOrNull() }.toList()
-                    if (ids.isNotEmpty()) {
-                        delay(800)
-                        resp = api.raiseLotCommit(
-                            cookie = getCookieString(), userAgent = userAgent,
-                            gameId = gameId, nodeId = ids.first(), nodeIds = ids
-                        )
-                        body = readBodySilent(resp)
-                        json = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
-                    } else {
-                        json = initJson
+                // FunPay просит выбрать разделы: берём все, что он предлагает (как в расширении)
+                if (json.has("modal")) {
+                    fun checkboxes(m: String) = Regex("""<input[^>]*type="checkbox"[^>]*value="(\d+)"""")
+                        .findAll(m).mapNotNull { it.groupValues[1].toIntOrNull() }.toList()
+                    var ids = checkboxes(json.optString("modal"))
+                    if (ids.isEmpty()) {
+                        val init = api.raiseLotInitial(cookie = getCookieString(), userAgent = userAgent, gameId = gameId, nodeId = nodeIds.first())
+                        ids = checkboxes((try { JSONObject(readBodySilent(init)) } catch (_: Exception) { JSONObject() }).optString("modal"))
                     }
+                    if (ids.isEmpty()) ids = nodeIds
+                    delay(800)
+                    resp = api.raiseLotCommit(
+                        cookie = getCookieString(), userAgent = userAgent,
+                        gameId = gameId, nodeId = ids.first(), nodeIds = ids
+                    )
+                    body = readBodySilent(resp)
+                    json = try { JSONObject(body) } catch (_: Exception) { JSONObject() }
                 }
 
                 val j = json ?: JSONObject()
-                val msg = j.optString("msg")
+                val msg = j.optString("msg").trim()
                 val waitField = j.optLong("wait", 0L)
                 val isError = j.optBoolean("error", false) || j.optInt("error", 0) != 0
+                val askUrl = j.optString("url").trim()
+                // время из ответа: поле wait или текст "Подождите 2 часа." (без слов о времени считаем, что его нет)
+                val hasTime = Regex("секунд|минут|хвилин|час|годин|second|minute|hour", RegexOption.IGNORE_CASE).containsMatchIn(msg)
+                val waitSec = if (waitField > 0) waitField else if (hasTime) SmartRaise.parseWaitSeconds(msg) else 0L
                 when {
-                    isWaitMessage(msg) -> {
-                        val waitSec = if (waitField > 0) waitField else SmartRaise.parseWaitSeconds(msg)
-                        SmartRaise.setCooldown(rp, gameId, waitSec)
-                        LogManager.addLogDebug("⏳ $title: $msg")
-                        skippedCooldown++
-                    }
-                    !isError -> {
+                    // поднято только если нет ошибки и FunPay не отправляет на другую страницу
+                    !isError && askUrl.isEmpty() -> {
                         raisedCount++
-                        // Следующая попытка — когда FunPay разрешит (поле wait), иначе через час.
                         SmartRaise.setCooldown(rp, gameId, if (waitField > 0) waitField else 3600L)
                         LogManager.addLog("⬆️ Подняты лоты: $title")
                     }
-                    else -> LogManager.addLog("❌ Поднятие ($title): ${msg.ifBlank { body.take(150) }}")
+                    askUrl.isNotEmpty() -> {
+                        SmartRaise.setCooldown(rp, gameId, if (waitField > 0) waitField else 3600L)
+                        LogManager.addLog("⚠️ Поднятие ($title): FunPay просит открыть страницу $askUrl")
+                    }
+                    isWaitMessage(msg) || waitSec > 0 -> {
+                        SmartRaise.setCooldown(rp, gameId, waitSec.coerceAtLeast(60L))
+                        LogManager.addLogDebug("⏳ $title: $msg")
+                        skippedCooldown++
+                    }
+                    else -> {
+                        SmartRaise.setCooldown(rp, gameId, 600L)
+                        LogManager.addLog("❌ Поднятие ($title): ${msg.ifBlank { body.take(150) }}")
+                    }
                 }
                 delay(1000)
             }

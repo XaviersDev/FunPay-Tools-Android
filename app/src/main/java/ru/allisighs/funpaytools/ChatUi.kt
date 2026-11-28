@@ -31,6 +31,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -246,7 +248,9 @@ data class ChatPalette(
     val serviceBg: Color,
     val serviceText: Color,
     val serviceLink: Color,
-    val serviceBorder: Color
+    val serviceBorder: Color,
+    /** Время в своих пузырях: цвет текста пузыря, приглушённый (). */
+    val outTime: Color = Color.Unspecified
 )
 
 @Composable
@@ -260,7 +264,7 @@ fun rememberChatPalette(theme: AppTheme): ChatPalette = remember(theme) {
     val surface = ThemeManager.parseColor(theme.surfaceColor)
     ChatPalette(
         isLight = isLight,
-        outBubble = lerp(surfaceOpaque, accent, if (isLight) 0.17f else 0.42f),
+        outBubble = lerp(surfaceOpaque, accent, if (isLight) 0.24f else 0.42f),
         inBubble = if (isLight) Color.White else surface,
         text = ThemeManager.parseColor(theme.textPrimaryColor),
         secondary = ThemeManager.parseColor(theme.textSecondaryColor),
@@ -273,7 +277,8 @@ fun rememberChatPalette(theme: AppTheme): ChatPalette = remember(theme) {
         serviceBg = if (isLight) lerp(Color.White, accent, 0.07f) else lerp(surfaceOpaque, accent, 0.16f),
         serviceText = ThemeManager.parseColor(theme.textPrimaryColor),
         serviceLink = if (isLight) lerp(accent, Color.Black, 0.1f) else lerp(accent, Color.White, 0.3f),
-        serviceBorder = accent.copy(alpha = if (isLight) 0.16f else 0.22f)
+        serviceBorder = accent.copy(alpha = if (isLight) 0.16f else 0.22f),
+        outTime = if (isLight) lerp(accent, Color.Black, 0.25f).copy(alpha = 0.75f) else Color.White.copy(alpha = 0.6f)
     )
 }
 
@@ -619,18 +624,12 @@ private fun BubbleContent(
     onRetrySend: (() -> Unit)? = null
 ) {
     val isMe = message.isMe
-    val big = 18.dp
-    val small = 6.dp
-    val tail = 4.dp
-    val shape = if (isMe) RoundedCornerShape(
-        topStart = big, bottomStart = big,
-        topEnd = if (isFirstInGroup) big else small,
-        bottomEnd = if (isLastInGroup) tail else small
-    ) else RoundedCornerShape(
-        topEnd = big, bottomEnd = big,
-        topStart = if (isFirstInGroup) big else small,
-        bottomStart = if (isLastInGroup) tail else small
-    )
+    // пузырь с хвостиком; полоса под хвостик зарезервирована сбоку всегда
+    val tailW = 7.dp
+    val shape = remember(isMe, isFirstInGroup, isLastInGroup) { BubbleShape(isMe, isFirstInGroup, isLastInGroup, tail = tailW) }
+    val bubbleColor = if (isMe) palette.outBubble else palette.inBubble
+    // на светлой теме у пузыря лёгкая тень снизу (1 dp); рисуется один раз, без размытия
+    val shadowColor = if (palette.isLight) Color.Black.copy(alpha = 0.085f) else Color.Transparent
     val profileUserId = if (!isMe) (message.authorUserId ?: otherUserId) else ""
     val authorName = when {
         isMe -> ""
@@ -644,7 +643,7 @@ private fun BubbleContent(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 8.dp),
+            .padding(start = if (isMe) 48.dp else 3.dp, end = if (isMe) 3.dp else 48.dp),
         horizontalArrangement = if (isMe) Arrangement.End else Arrangement.Start,
         verticalAlignment = Alignment.Bottom
     ) {
@@ -662,18 +661,33 @@ private fun BubbleContent(
             } else {
                 Spacer(Modifier.width(34.dp))
             }
-            Spacer(Modifier.width(6.dp))
+            Spacer(Modifier.width(2.dp))
         }
 
         Column(
             modifier = Modifier
-                .widthIn(max = 300.dp)
+                .widthIn(max = 306.dp)
                 .graphicsLayer {
                     scaleX = scale; scaleY = scale
                     transformOrigin = androidx.compose.ui.graphics.TransformOrigin(if (isMe) 1f else 0f, 0.5f)
                 }
+                .drawWithCache {
+                    val outline = shape.createOutline(size, layoutDirection, this)
+                    val shadowPath = androidx.compose.ui.graphics.Path().apply {
+                        when (outline) {
+                            is androidx.compose.ui.graphics.Outline.Generic -> addPath(outline.path)
+                            is androidx.compose.ui.graphics.Outline.Rounded -> addRoundRect(outline.roundRect)
+                            is androidx.compose.ui.graphics.Outline.Rectangle -> addRect(outline.rect)
+                        }
+                    }
+                    val dy = 1.dp.toPx()
+                    onDrawBehind {
+                        if (shadowColor.alpha > 0f) translate(top = dy) { drawPath(shadowPath, shadowColor) }
+                        drawPath(shadowPath, bubbleColor)
+                    }
+                }
                 .clip(shape)
-                .background(if (isMe) palette.outBubble else palette.inBubble)
+                .padding(start = if (isMe) 0.dp else tailW, end = if (isMe) tailW else 0.dp)
                 .animateContentSize(spring(stiffness = Spring.StiffnessMediumLow))
         ) {
             if (badgeLabel != null && isFirstInGroup && !isMe) {
@@ -784,9 +798,9 @@ private fun BubbleContent(
                     }
                     Text(
                         hhmm,
-                        modifier = Modifier.align(Alignment.BottomEnd),
-                        fontSize = 11.sp,
-                        color = palette.secondary.copy(alpha = 0.85f)
+                        modifier = Modifier.align(Alignment.BottomEnd).offset(y = 2.dp),
+                        fontSize = 11.5.sp,
+                        color = if (isMe) palette.outTime else palette.secondary.copy(alpha = 0.8f)
                     )
                 }
                 if (isLong) {

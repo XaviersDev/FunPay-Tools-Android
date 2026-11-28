@@ -284,6 +284,9 @@ object ConcurentManager {
     suspend fun tick(context: Context, repository: FunPayRepository) {
         val s = getSettings(context)
         if (!s.enabled) return
+        // PRO или открыто рекламой; когда 5 минут после рекламы прошли, публикации останавливаются
+        LicenseManager.ensureInit(context)
+        if (!LicenseManager.hasAccess(PremiumFeature.CONCURENT)) return
         if (!shouldPostNow(context, s)) return
 
         val pick = pickNext(s) ?: run {

@@ -455,7 +455,8 @@ abstract class FunPayBaseWidget : AppWidgetProvider() {
             }
 
             
-            val freshProfile = try {
+            // при полном выключении виджет показывает последние сохранённые данные и в сеть не ходит
+            val freshProfile = if (AppPower.isOff(context)) null else try {
                 repository.getSelfProfile()
             } catch (e: Exception) {
                 null

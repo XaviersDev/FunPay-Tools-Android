@@ -43,6 +43,7 @@ class FunPayService : Service() {
         super.onCreate()
         
         mainRepository = FunPayRepository(this)
+        try { LicenseManager.ensureInit(this) } catch (_: Exception) {}
 
         
         try {

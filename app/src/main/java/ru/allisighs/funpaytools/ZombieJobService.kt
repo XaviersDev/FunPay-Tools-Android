@@ -8,7 +8,7 @@ import android.os.Build
 class ZombieJobService : JobService() {
     override fun onStartJob(params: JobParameters?): Boolean {
         val repo = FunPayRepository(this)
-        if (repo.hasAuth() && repo.getSetting("auto_start_on_boot")) {
+        if (!AppPower.isOff(this) && repo.hasAuth() && repo.getSetting("auto_start_on_boot")) {
             try {
                 val serviceIntent = Intent(this, FunPayService::class.java)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

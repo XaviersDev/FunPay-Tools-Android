@@ -280,26 +280,90 @@ fun ThemeCustomizationScreen(
                     ),
                     shape = RoundedCornerShape(selectedTheme.borderRadius.dp)
                 ) {
+                    val tp = ThemeManager.parseColor(selectedTheme.textPrimaryColor)
+                    val ts = ThemeManager.parseColor(selectedTheme.textSecondaryColor)
                     Column(modifier = Modifier.padding(16.dp)) {
-                        ColorOption("Основной цвет", selectedTheme.primaryColor) {
+                        ColorOption("Основной цвет", selectedTheme.primaryColor, tp, ts) {
                             editingColor = "primary"; showColorPicker = true
                         }
-                        ColorOption("Акцент", selectedTheme.accentColor) {
+                        ColorOption("Акцент", selectedTheme.accentColor, tp, ts) {
                             editingColor = "accent"; showColorPicker = true
                         }
                         if (!amoledMode) {
-                            ColorOption("Фон", selectedTheme.backgroundColor) {
+                            ColorOption("Фон", selectedTheme.backgroundColor, tp, ts) {
                                 editingColor = "background"; showColorPicker = true
                             }
-                            ColorOption("Поверхность", selectedTheme.surfaceColor) {
+                            ColorOption("Поверхность", selectedTheme.surfaceColor, tp, ts) {
                                 editingColor = "surface"; showColorPicker = true
                             }
                         }
-                        ColorOption("Основной текст", selectedTheme.textPrimaryColor) {
+                        ColorOption("Основной текст", selectedTheme.textPrimaryColor, tp, ts) {
                             editingColor = "textPrimary"; showColorPicker = true
                         }
-                        ColorOption("Вторичный текст", selectedTheme.textSecondaryColor) {
+                        ColorOption("Вторичный текст", selectedTheme.textSecondaryColor, tp, ts) {
                             editingColor = "textSecondary"; showColorPicker = true
+                        }
+                    }
+                }
+            }
+
+            // ==================== УЗОР В ЧАТАХ ====================
+            item {
+                Text(
+                    text = "Узор в чатах",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = ThemeManager.parseColor(selectedTheme.textPrimaryColor),
+                    modifier = Modifier.padding(top = 8.dp)
+                )
+            }
+
+            item {
+                val tp = ThemeManager.parseColor(selectedTheme.textPrimaryColor)
+                val ts = ThemeManager.parseColor(selectedTheme.textSecondaryColor)
+                val accent = ThemeManager.parseColor(selectedTheme.accentColor)
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = ThemeManager.parseColor(selectedTheme.surfaceColor)),
+                    shape = RoundedCornerShape(selectedTheme.borderRadius.dp)
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("Показывать узор", fontSize = 16.sp, color = tp)
+                                Text(
+                                    if (selectedTheme.useWallpaper) "Сейчас вместо узора стоят ваши обои" else "Значки на фоне переписки",
+                                    fontSize = 12.sp, color = ts
+                                )
+                            }
+                            Switch(
+                                checked = !selectedTheme.hidePattern,
+                                onCheckedChange = { commit(selectedTheme.copy(hidePattern = !it)) },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = accent,
+                                    checkedTrackColor = accent.copy(alpha = 0.5f)
+                                )
+                            )
+                        }
+                        if (!selectedTheme.hidePattern) {
+                            val custom = selectedTheme.patternColor?.takeIf { it.isNotBlank() }
+                            ColorOption("Цвет узора", custom ?: "Авто", tp, ts, swatch = custom ?: selectedTheme.accentColor) {
+                                editingColor = "pattern"; showColorPicker = true
+                            }
+                            if (custom != null) {
+                                Text(
+                                    "Вернуть автоматический цвет",
+                                    color = accent, fontSize = 13.sp,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { commit(selectedTheme.copy(patternColor = null)) }
+                                        .padding(vertical = 6.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -316,6 +380,7 @@ fun ThemeCustomizationScreen(
                 "surface"        -> selectedTheme.surfaceColor
                 "textPrimary"    -> selectedTheme.textPrimaryColor
                 "textSecondary"  -> selectedTheme.textSecondaryColor
+                "pattern"        -> selectedTheme.patternColor?.takeIf { it.isNotBlank() } ?: selectedTheme.accentColor
                 else -> "#FFFFFF"
             },
             onColorSelected = { color ->
@@ -326,6 +391,7 @@ fun ThemeCustomizationScreen(
                     "surface"        -> selectedTheme.copy(surfaceColor = color, originalSurfaceColor = color)
                     "textPrimary"    -> selectedTheme.copy(textPrimaryColor = color)
                     "textSecondary"  -> selectedTheme.copy(textSecondaryColor = color)
+                    "pattern"        -> selectedTheme.copy(patternColor = color)
                     else -> selectedTheme
                 }
                 commit(updated)
@@ -688,7 +754,14 @@ fun ThemePreviewCard(
 }
 
 @Composable
-fun ColorOption(label: String, color: String, onClick: () -> Unit) {
+fun ColorOption(
+    label: String,
+    color: String,
+    textColor: Color = Color.White,
+    hintColor: Color = Color.Gray,
+    swatch: String = color,
+    onClick: () -> Unit
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -697,7 +770,7 @@ fun ColorOption(label: String, color: String, onClick: () -> Unit) {
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(text = label, color = Color.White)
+        Text(text = label, color = textColor)
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -705,14 +778,15 @@ fun ColorOption(label: String, color: String, onClick: () -> Unit) {
             Text(
                 text = color.uppercase(),
                 fontSize = 12.sp,
-                color = Color.Gray
+                color = hintColor
             )
             Box(
                 modifier = Modifier
                     .size(32.dp)
                     .clip(CircleShape)
-                    .background(ThemeManager.parseColor(color))
-                    .border(1.dp, Color.White.copy(alpha = 0.3f), CircleShape)
+                    .background(ThemeManager.parseColor(swatch))
+                    // рамка в цвет подписи: белый кружок видно и на белой карточке
+                    .border(1.dp, hintColor.copy(alpha = 0.45f), CircleShape)
             )
         }
     }

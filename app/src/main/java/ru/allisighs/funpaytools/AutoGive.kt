@@ -245,7 +245,7 @@ fun AutoDeliveryCard(
                 )
             }
 
-            AnimatedVisibility(visible = settings.enabled) {
+            AnimatedVisibility(visible = settings.enabled || LocalInSettingSheet.current) {
                 Column {
                     Spacer(Modifier.height(12.dp))
                     Button(

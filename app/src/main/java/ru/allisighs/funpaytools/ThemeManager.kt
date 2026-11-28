@@ -57,7 +57,13 @@ data class AppTheme(
     /** Сила параллакса (0..1). 0.05 — еле заметно, 0.2 — сильно. */
     val parallaxIntensity: Float = 0.08f,
     /** Таймстемп последней загрузки обоев — для инвалидации кеша bitmap. */
-    val wallpaperVersion: Long = 0L
+    val wallpaperVersion: Long = 0L,
+
+    // === Узор на фоне переписки ===
+    /** Цвет значков узора; пусто: подбирается под тему автоматически */
+    val patternColor: String? = null,
+    /** Спрятать узор (остаётся только мягкий градиент) */
+    val hidePattern: Boolean = false
 )
 
 object ThemeManager {
@@ -356,6 +362,8 @@ object ThemeManager {
         val safeUseWp = runCatching { t.useWallpaper }.getOrNull() ?: false
         val safeIsAmoled = runCatching { t.isAmoled }.getOrNull() ?: false
         val safeWpPath = runCatching { t.wallpaperPath }.getOrNull()
+        val safePatternColor = runCatching { t.patternColor }.getOrNull()?.takeIf { it.isNotBlank() }
+        val safeHidePattern = runCatching { t.hidePattern }.getOrNull() ?: false
 
         return AppTheme(
             name                   = safeName,
@@ -378,7 +386,9 @@ object ThemeManager {
             wallpaperBlur          = safeBlur,
             wallpaperEffect        = safeEffect,
             parallaxIntensity      = safeParallax,
-            wallpaperVersion       = safeVersion
+            wallpaperVersion       = safeVersion,
+            patternColor           = safePatternColor,
+            hidePattern            = safeHidePattern
         )
     }
 

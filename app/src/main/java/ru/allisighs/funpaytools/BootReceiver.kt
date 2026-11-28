@@ -37,7 +37,7 @@ class BootReceiver : BroadcastReceiver() {
             try {
                 val repository = FunPayRepository(context)
 
-                if (repository.hasAuth() && repository.getSetting("auto_start_on_boot")) {
+                if (!AppPower.isOff(context) && repository.hasAuth() && repository.getSetting("auto_start_on_boot")) {
 
 
                     if (action.contains("BOOT")) {

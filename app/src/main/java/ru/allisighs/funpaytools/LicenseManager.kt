@@ -185,6 +185,9 @@ object LicenseManager {
     }
 
 
+    /** Для фонового сервиса: он может стартовать без экрана приложения, и лицензия тогда не загружена. */
+    fun ensureInit(context: Context) { if (ctx == null) init(context) }
+
     fun hasAccess(feature: PremiumFeature): Boolean =
         isProActive() || isAdUnlocked(feature)
 
@@ -459,7 +462,7 @@ fun AiLimitDialog(
                 if (adFailed) {
                     Spacer(Modifier.height(10.dp))
                     Text(
-                        "Реклама не загрузилась, но запросы добавлены.",
+                        "Реклама закрыта раньше времени, запросы не добавлены.",
                         fontSize = 12.sp, color = ThemeManager.parseColor(theme.textSecondaryColor),
                         textAlign = TextAlign.Center
                     )
@@ -472,17 +475,15 @@ fun AiLimitDialog(
                         onClick = {
                             if (loading) return@Button
                             loading = true
+                            adFailed = false
                             Ads.showRewardedAd(activity) { success ->
                                 loading = false
-                                LicenseManager.applyAiAdBonus()
-                                if (!success) {
-                                    adFailed = true
-                                    CoroutineScope(Dispatchers.Main).launch {
-                                        delay(2000)
-                                        onBonusGranted()
-                                    }
-                                } else {
+                                // награда только за досмотренную до конца рекламу
+                                if (success) {
+                                    LicenseManager.applyAiAdBonus()
                                     onBonusGranted()
+                                } else {
+                                    adFailed = true
                                 }
                             }
                         },
@@ -691,15 +692,12 @@ fun PremiumDialog(
                             loadingAd = true; adFailed = false
                             Ads.showRewardedAd(activity) { success ->
                                 loadingAd = false
-                                LicenseManager.applyAdUnlock(feature)
-                                if (!success) {
-                                    adFailed = true
-                                    CoroutineScope(Dispatchers.Main).launch {
-                                        delay(2500)
-                                        onUnlocked()
-                                    }
-                                } else {
+                                // доступ только за досмотренную до конца рекламу
+                                if (success) {
+                                    LicenseManager.applyAdUnlock(feature)
                                     onUnlocked()
+                                } else {
+                                    adFailed = true
                                 }
                             }
                         },
@@ -726,7 +724,7 @@ fun PremiumDialog(
                     if (adFailed) {
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            "Реклама не загрузилась, доступ открыт.",
+                            "Реклама закрыта раньше времени, доступ не открыт.",
                             fontSize  = 11.sp,
                             color     = ThemeManager.parseColor(theme.textSecondaryColor),
                             textAlign = TextAlign.Center

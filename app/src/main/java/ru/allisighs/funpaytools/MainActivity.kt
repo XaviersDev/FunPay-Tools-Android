@@ -81,6 +81,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
@@ -117,6 +118,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.SpanStyle
@@ -248,7 +251,7 @@ class MainActivity : ComponentActivity() {
 
 
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-        try {
+        if (!AppPower.isOff(this)) try {
             val jobScheduler = getSystemService(JOB_SCHEDULER_SERVICE) as JobScheduler
             val componentName = ComponentName(this, ZombieJobService::class.java)
 
@@ -332,6 +335,8 @@ class MainActivity : ComponentActivity() {
                 FunPayToolsApp(startDest, repository, currentTheme, pendingChatId) { newTheme ->
                     currentTheme = newTheme
                 }
+                // экран рекламы поверх всего (объявления из ads/ads.json на GitHub сайта)
+                AdHost(currentTheme)
             }
         }
     }
@@ -1764,7 +1769,7 @@ fun DashboardScreen(navController: NavController, repository: FunPayRepository, 
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
-    var selectedTab by remember { mutableIntStateOf(0) }
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var chats by remember { mutableStateOf<List<ChatItem>>(emptyList()) }
     val logs by LogManager.logs.collectAsState()
     var updateInfo by remember { mutableStateOf<UpdateInfo?>(null) }
@@ -1773,6 +1778,16 @@ fun DashboardScreen(navController: NavController, repository: FunPayRepository, 
 
     var isLoadingChats by remember { mutableStateOf(true) }
     var hasLoadedOnce by remember { mutableStateOf(false) }
+    // заголовок: "Обновление..." пока чаты грузятся дольше полсекунды, "Соединение..." после ошибки сети
+    var refreshing by remember { mutableStateOf(false) }
+    var netError by remember { mutableStateOf(false) }
+    var showUpdating by remember { mutableStateOf(false) }
+    LaunchedEffect(refreshing) {
+        if (refreshing) { delay(600); showUpdating = true } else showUpdating = false
+    }
+    var showStories by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { FptStories.init(context) }
+    if (showStories) StoryViewer(currentTheme) { showStories = false }
 
 
     val activeAccount = repository.getActiveAccount()
@@ -1806,7 +1821,9 @@ fun DashboardScreen(navController: NavController, repository: FunPayRepository, 
 
         while (true) {
             try {
+                refreshing = true
                 val loadedChats = repository.getChats()
+                netError = false
 
 
 
@@ -1835,7 +1852,9 @@ fun DashboardScreen(navController: NavController, repository: FunPayRepository, 
             } catch (e: Exception) {
                 LogManager.addLog("❌ Ошибка загрузки чатов: ${e.message}")
                 isLoadingChats = false
+                netError = true
             }
+            refreshing = false
             delay(5000)
         }
     }
@@ -1852,14 +1871,27 @@ fun DashboardScreen(navController: NavController, repository: FunPayRepository, 
             topBar = {
                 TopAppBar(
                     title = {
-                        // Как в логотипе: "FunPay" — основным цветом, "Tools" — акцентным
-                        Text(
-                            buildAnnotatedString {
-                                withStyle(SpanStyle(color = ThemeManager.parseColor(currentTheme.textPrimaryColor))) { append("FunPay ") }
-                                withStyle(SpanStyle(color = ThemeManager.parseColor(currentTheme.accentColor))) { append("Tools") }
-                            },
-                            fontWeight = FontWeight.Black
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            // истории канала FunPay Tools: кружок у заголовка
+                            ChannelStory(currentTheme) { showStories = true }
+                            val status = when {
+                                netError -> "Соединение..."
+                                showUpdating || (isLoadingChats && !hasLoadedOnce) -> "Обновление..."
+                                else -> null
+                            }
+                            androidx.compose.animation.Crossfade(targetState = status, label = "title") { st ->
+                                if (st != null) Text(st, fontWeight = FontWeight.Bold, fontSize = 20.sp,
+                                    color = ThemeManager.parseColor(currentTheme.textPrimaryColor), maxLines = 1)
+                                else Text(
+                                    // Как в логотипе: "FunPay" основным цветом, "Tools" акцентным
+                                    buildAnnotatedString {
+                                        withStyle(SpanStyle(color = ThemeManager.parseColor(currentTheme.textPrimaryColor))) { append("FunPay ") }
+                                        withStyle(SpanStyle(color = ThemeManager.parseColor(currentTheme.accentColor))) { append("Tools") }
+                                    },
+                                    fontWeight = FontWeight.Black, maxLines = 1
+                                )
+                            }
+                        }
                     },
                     actions = {
 
@@ -1903,102 +1935,69 @@ fun DashboardScreen(navController: NavController, repository: FunPayRepository, 
                         }
 
 
-                        IconButton(onClick = { navController.navigate("accounts") }) {
-                            Icon(
-                                imageVector = Icons.Default.AccountCircle,
-                                contentDescription = "Accounts",
-                                tint = ThemeManager.parseColor(currentTheme.textPrimaryColor)
-                            )
-                        }
-
-
-                        IconButton(onClick = {
-                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/fptools"))
-                            context.startActivity(intent)
-                        }) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.Send,
-                                contentDescription = "Telegram",
-                                tint = ThemeManager.parseColor(currentTheme.textPrimaryColor)
-                            )
-                        }
-
-
-                        IconButton(onClick = { navController.navigate("settings") }) {
-                            Icon(Icons.Default.Settings, "Settings", tint = ThemeManager.parseColor(currentTheme.textPrimaryColor))
+                        // аккаунты, канал и настройки: в меню ⋮ (заголовку нужно место под истории)
+                        var topMenu by remember { mutableStateOf(false) }
+                        Box {
+                            IconButton(onClick = { topMenu = true }) {
+                                Icon(Icons.Default.MoreVert, "Меню", tint = ThemeManager.parseColor(currentTheme.textPrimaryColor))
+                            }
+                            DropdownMenu(
+                                expanded = topMenu,
+                                onDismissRequest = { topMenu = false },
+                                modifier = Modifier.background(ThemeManager.dialogSurface(currentTheme))
+                            ) {
+                                val tp = ThemeManager.parseColor(currentTheme.textPrimaryColor)
+                                val ts = ThemeManager.parseColor(currentTheme.textSecondaryColor)
+                                DropdownMenuItem(
+                                    text = { Text("Аккаунты", color = tp) },
+                                    leadingIcon = { Icon(Icons.Default.AccountCircle, null, tint = ts) },
+                                    onClick = { topMenu = false; navController.navigate("accounts") }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Канал FunPay Tools", color = tp) },
+                                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.Send, null, tint = ts) },
+                                    onClick = {
+                                        topMenu = false
+                                        try { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/fptools"))) } catch (_: Exception) {}
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Настройки", color = tp) },
+                                    leadingIcon = { Icon(Icons.Default.Settings, null, tint = ts) },
+                                    onClick = { topMenu = false; navController.navigate("settings") }
+                                )
+                            }
                         }
                     },
-                    colors = TopAppBarDefaults.topAppBarColors(containerColor = ThemeManager.parseColor(currentTheme.surfaceColor))
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        // на вкладке чатов шапка того же цвета, что и список, без ступенек
+                        containerColor = if (selectedTab == 0) chatSheetColor(currentTheme) else ThemeManager.parseColor(currentTheme.surfaceColor)
+                    )
                 )
             },
 
-            bottomBar = {
-                Surface(
-                    color = ThemeManager.parseColor(currentTheme.surfaceColor),
-                    shadowElevation = 8.dp
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .navigationBarsPadding()
-                            .height(56.dp)
-                            .padding(horizontal = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        val unreadCount = chats.count { it.isUnread }
-                        val employeeTabs = EmployeeMode.state.value
-                        (if (employeeTabs) listOf(
-                            0 to Icons.Default.Chat,
-                            8 to Icons.Default.Storefront,
-                            5 to Icons.Default.ShoppingBag
-                        ) else listOf(
-                            0 to Icons.Default.Chat,
-                            1 to Icons.Default.Tune,
-                            6 to Icons.Default.AccountCircle,
-                            2 to Icons.Default.Person,
-                            5 to Icons.Default.ShoppingBag,
-                            3 to Icons.Default.Support,
-                            7 to Icons.Default.Extension,
-                            4 to Icons.Default.Terminal
-                        )).forEach { (index, icon) ->
-                            val isSelected = selectedTab == index
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .fillMaxHeight()
-                                    .clickable(
-                                        interactionSource = remember { MutableInteractionSource() },
-                                        indication = null
-                                    ) { if (index == 8) navController.navigate("lots") else selectedTab = index },
-                                contentAlignment = Alignment.Center
-                            ) {
-
-                                Box(
-                                    modifier = Modifier
-                                        .size(40.dp)
-                                        .clip(CircleShape)
-                                        .background(if (isSelected) ThemeManager.parseColor(currentTheme.accentColor).copy(alpha = 0.2f) else Color.Transparent),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    val iconTint = if (isSelected) ThemeManager.parseColor(currentTheme.accentColor) else ThemeManager.parseColor(currentTheme.textSecondaryColor)
-                                    if (index == 0 && unreadCount > 0) {
-                                        BadgedBox(badge = {
-                                            Badge(containerColor = ThemeManager.parseColor(currentTheme.accentColor)) {
-                                                Text(if (unreadCount > 99) "99+" else unreadCount.toString(), fontSize = 9.sp, color = Color.White)
-                                            }
-                                        }) { Icon(icon, null, tint = iconTint) }
-                                    } else {
-                                        Icon(icon, null, tint = iconTint)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
         ) { padding ->
-            Column(modifier = Modifier.padding(padding).fillMaxSize()) {
+            val employeeTabs = EmployeeMode.state.value
+            val tabItems = if (employeeTabs) listOf(
+                0 to Icons.Default.Chat,
+                8 to Icons.Default.Storefront,
+                5 to Icons.Default.ShoppingBag
+            ) else listOf(
+                0 to Icons.Default.Chat,
+                1 to Icons.Default.Tune,
+                2 to Icons.Default.Person,
+                5 to Icons.Default.ShoppingBag,
+                3 to Icons.Default.Support,
+                7 to Icons.Default.Extension,
+                4 to Icons.Default.Terminal
+            )
+            val unreadCount = chats.count { it.isUnread }
+            // высота плавающей панели вместе с отступом системной навигации
+            val navInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+            val barSpace = 78.dp + navInset
+            Box(Modifier.fillMaxSize()) {
+            // чаты уходят под стеклянную панель (у списка свой отступ снизу), остальные вкладки заканчиваются над ней
+            Column(modifier = Modifier.padding(top = padding.calculateTopPadding(), bottom = if (selectedTab == 0) 0.dp else barSpace).fillMaxSize()) {
                 if (updateInfo?.hasUpdate == true) {
                     Box(
                         modifier = Modifier
@@ -2024,9 +2023,10 @@ fun DashboardScreen(navController: NavController, repository: FunPayRepository, 
                 when (selectedTab) {
                     0 -> ChatListView(chats, isLoadingChats && !hasLoadedOnce, navController, currentTheme, repository) { selectedTab = 3 }
                     1 -> ControlView(navController, repository, currentTheme, onNavigateToSupport = { selectedTab = 3 })
-                    2 -> ProfileScreen(
+                    2, 6 -> ProfileScreen(
                         repository = repository,
                         theme = currentTheme,
+                        navController = navController,
                         onOpenTariffs = { navController.navigate("donations") },
                         onOpenLots = { navController.navigate("lots") },
                         onLogout = {
@@ -2036,9 +2036,18 @@ fun DashboardScreen(navController: NavController, repository: FunPayRepository, 
                     3 -> SupportScreenView(repository, currentTheme) { selectedTab = 0 }
                     4 -> ConsoleView(logs, currentTheme, navController)
                     5 -> SalesScreen(repository = repository, theme = currentTheme, navController = navController)
-                    6 -> FptAccountScreen(repository, currentTheme, navController)
                     7 -> PluginsMainScreen(navController, repository, currentTheme, isTab = true)
                 }
+            }
+            GlassTabBar(
+                items = tabItems,
+                // FunPay Tools и FunPay теперь в одном профиле
+                selected = if (selectedTab == 6) 2 else selectedTab,
+                theme = currentTheme,
+                badgeFor = { if (it == 0) unreadCount else 0 },
+                onSelect = { index -> if (index == 8) navController.navigate("lots") else selectedTab = index },
+                modifier = Modifier.align(Alignment.BottomCenter)
+            )
             }
         }
     }
@@ -2121,32 +2130,40 @@ fun ChatListView(
         NewChatDialog(repository = repository, navController = navController, theme = theme, onDismiss = { showNewChat = false })
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-    Column(modifier = Modifier.fillMaxSize()) {
-
+    // место под плавающую стеклянную панель вкладок снизу
+    val barSpace = 84.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    // "Личные / Игровые / Общий" уезжают вверх вместе со списком, папки остаются на месте
+    val header = rememberCollapsingHeader()
+    LaunchedEffect(mode) { header.reset(); header.enabled = mode != ChatListMode.GLOBAL }
+    Box(modifier = Modifier.fillMaxSize().background(chatSheetColor(theme))) {
+    Column(modifier = Modifier.fillMaxSize().nestedScroll(header.connection)) {
 
         ChatModeSegmentedControl(
             mode = mode,
             onModeChanged = { mode = it },
-            theme = theme
+            theme = theme,
+            modifier = Modifier.collapsingHeader(header)
         )
 
         when (mode) {
             ChatListMode.GAMES -> {
-
-                GameChatsView(navController = navController, theme = theme)
+                Box(Modifier.padding(bottom = barSpace)) {
+                    GameChatsView(navController = navController, theme = theme)
+                }
             }
 
             ChatListMode.GLOBAL -> {
-                GlobalChatView(navController = navController, theme = theme, repository = repository)
+                Box(Modifier.padding(bottom = barSpace)) {
+                    GlobalChatView(navController = navController, theme = theme, repository = repository)
+                }
             }
 
-            ChatListMode.PERSONAL -> {
-
-                Row(
+            ChatListMode.PERSONAL -> Box(Modifier.fillMaxSize()) {
+                // папки висят поверх списка, чаты прокручиваются под стеклом
+                val folderRow: @Composable () -> Unit = { Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(36.dp),
+                        .height(46.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Box(modifier = Modifier.weight(1f)) {
@@ -2165,7 +2182,7 @@ fun ChatListView(
                         modifier = Modifier.padding(end = 10.dp),
                         placeholder = "Чат"
                     )
-                }
+                } }
 
                 HorizontalPager(
                     state = pagerState,
@@ -2239,10 +2256,10 @@ fun ChatListView(
                             }
                         }
                     } else {
+                        // один сплошной лист под строками (поверх обоев полупрозрачный)
                         LazyColumn(
                             modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 16.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                            contentPadding = PaddingValues(top = 48.dp, bottom = barSpace + 8.dp)
                         ) {
                             items(filtered.distinctBy { it.id }, key = { it.id }) { chat ->
                                 ChatItemView(
@@ -2261,21 +2278,21 @@ fun ChatListView(
                         }
                     }
                 }
+                folderRow()
             }
         }
     }
 
-        // «+» — написать новому (или старому) собеседнику по нику/ссылке, как в расширении
+        // написать новому (или старому) собеседнику по нику или ссылке; прячется, пока список листают вниз
         if (mode == ChatListMode.PERSONAL) {
-            FloatingActionButton(
+            GlassFab(
+                visible = header.fabShown,
+                theme = theme,
+                icon = Icons.Default.Edit,
+                contentDescription = "Новый чат",
                 onClick = { showNewChat = true },
-                containerColor = ThemeManager.parseColor(theme.accentColor),
-                contentColor = Color.White,
-                shape = CircleShape,
-                modifier = Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 16.dp)
-            ) {
-                Icon(Icons.Default.Add, contentDescription = "Новый чат")
-            }
+                modifier = Modifier.align(Alignment.BottomEnd).padding(end = 18.dp, bottom = barSpace + 10.dp)
+            )
         }
     }
 }
@@ -2429,56 +2446,46 @@ fun ChatItemView(
         )
     }
 
-    Box(modifier = Modifier
-        .fillMaxWidth()
-        .clickable { navController.navigate("chat/${chat.id}/${chat.username}") }.clip(RoundedCornerShape(theme.borderRadius.dp)).background(ThemeManager.parseColor(theme.surfaceColor).copy(alpha = theme.containerOpacity))) {
+    // Строка: аватарка 58 dp, имя и время сверху, текст и отметка о непрочитанном снизу,
+    // без разделителей. Меню чата: долгое нажатие.
+    val accent = ThemeManager.parseColor(theme.accentColor)
+    val textPrimary = ThemeManager.parseColor(theme.textPrimaryColor)
+    val textSecondary = ThemeManager.parseColor(theme.textSecondaryColor)
+    val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .combinedClickable(
+                onClick = { navController.navigate("chat/${chat.id}/${chat.username}") },
+                onLongClick = {
+                    haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                    showMenu = true
+                }
+            )
+    ) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(12.dp),
+            modifier = Modifier.fillMaxWidth().height(78.dp).padding(start = 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(contentAlignment = Alignment.BottomCenter) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.width(48.dp)
-                ) {
-                    FramedAvatar(uid = null, name = chat.username, size = 48.dp) {
+                FramedAvatar(uid = null, name = chat.username, size = 58.dp) {
                     AsyncImage(
                         model = chat.avatarUrl,
                         contentDescription = "Avatar",
                         modifier = Modifier
-                            .size(48.dp)
+                            .size(58.dp)
                             .clip(CircleShape)
-                            .background(Color.Gray)
+                            .background(textSecondary.copy(alpha = 0.25f))
                             .clickable(enabled = !GameChatsRegistry.isSystemChatId(chat.id)) {
                                 navController.navigate("profile/${chat.id}/${chat.username}")
                             },
                         contentScale = ContentScale.Crop
                     )
-                    }
-                    if (assignedLabels.isNotEmpty()) {
-                        Spacer(Modifier.height(3.dp))
-                        Row(
-                            horizontalArrangement = Arrangement.Center,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            assignedLabels.take(4).forEachIndexed { index, label ->
-                                Box(
-                                    modifier = Modifier
-                                        .size(6.dp)
-                                        .clip(CircleShape)
-                                        .background(ThemeManager.parseColor(label.color))
-                                        .clickable { showTooltip(label.name) }
-                                )
-                                if (index < assignedLabels.take(4).lastIndex) Spacer(Modifier.width(2.dp))
-                            }
-                        }
-                    }
                 }
-
                 if (labelTooltip != null) {
                     Box(
                         modifier = Modifier
-                            .offset(y = (-54).dp)
+                            .offset(y = (-62).dp)
                             .background(Color.Black.copy(alpha = 0.75f), RoundedCornerShape(6.dp))
                             .padding(horizontal = 6.dp, vertical = 3.dp)
                     ) {
@@ -2486,53 +2493,64 @@ fun ChatItemView(
                     }
                 }
             }
-            Spacer(modifier = Modifier.width(12.dp))
-            Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    EpicNicknameText(
-                        text = chat.username,
-                        style = LocalTextStyle.current.copy(
-                            color = ThemeManager.parseColor(theme.textPrimaryColor)
-                        ),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                }
-                Text(
-                    chatPreviewText(chat.lastMessage),
-                    color = ThemeManager.parseColor(theme.textSecondaryColor),
-                    fontSize = 14.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            Column(horizontalAlignment = Alignment.End) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(chat.date, fontSize = 11.sp, color = ThemeManager.parseColor(theme.textSecondaryColor))
-                    Spacer(Modifier.width(2.dp))
-                    Box(
-                        modifier = Modifier
-                            .size(22.dp)
-                            .clip(CircleShape)
-                            .clickable { showMenu = true },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            Icons.Default.MoreVert,
-                            null,
-                            tint = ThemeManager.parseColor(theme.textSecondaryColor),
-                            modifier = Modifier.size(15.dp)
+            Spacer(modifier = Modifier.width(13.dp))
+            Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                Column(
+                    modifier = Modifier.align(Alignment.CenterStart).fillMaxWidth().padding(end = 14.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                            EpicNicknameText(
+                                text = chat.username,
+                                style = LocalTextStyle.current.copy(
+                                    color = textPrimary,
+                                    fontSize = 17.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            // метки чата: цветные точки после имени (нажатие показывает название)
+                            assignedLabels.take(4).forEach { label ->
+                                Spacer(Modifier.width(5.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(ThemeManager.parseColor(label.color))
+                                        .clickable { showTooltip(label.name) }
+                                )
+                            }
+                        }
+                        Text(
+                            chat.date,
+                            fontSize = 13.sp,
+                            color = if (chat.isUnread) accent else textSecondary,
+                            maxLines = 1,
+                            modifier = Modifier.padding(start = 8.dp)
                         )
                     }
-                }
-                if (chat.isUnread) {
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Box(
-                        modifier = Modifier
-                            .size(8.dp)
-                            .background(ThemeManager.parseColor(theme.accentColor), CircleShape)
-                    )
+                    Spacer(Modifier.height(4.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            chatPreviewText(chat.lastMessage),
+                            color = if (chat.isUnread) textPrimary.copy(alpha = 0.78f) else textSecondary,
+                            fontSize = 15.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (chat.isUnread) {
+                            Spacer(Modifier.width(8.dp))
+                            // FunPay не говорит, сколько непрочитанных: значок без числа, как "отметить непрочитанным"
+                            Box(
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .background(accent, CircleShape)
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -2574,6 +2592,8 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
     var showReadMarkDialog by remember { mutableStateOf(false) }
     var showAiVarDialog by remember { mutableStateOf(false) }
     var showPremiumFor by remember { mutableStateOf<PremiumFeature?>(null) }
+    // растёт после покупки или просмотра рекламы: строки с PRO-функциями перечитывают доступ
+    var accessTick by remember { mutableIntStateOf(0) }
 
     fun isAllowed(f: String) = !busySettings.enabled || when (f) {
         "raise" -> busySettings.keepRaise
@@ -2605,8 +2625,8 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
     showPremiumFor?.let { f ->
         PremiumDialog(
             feature = f, theme = theme,
-            onDismiss = { showPremiumFor = null },
-            onUnlocked = { showPremiumFor = null }
+            onDismiss = { showPremiumFor = null; accessTick++ },
+            onUnlocked = { showPremiumFor = null; accessTick++ }
         )
     }
     if (showBusyDialog) {
@@ -2640,6 +2660,14 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
         listOf(floodSettings.enabled).count { it }
     )
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    // разделы можно спрятать: тогда все функции идут одним списком, без вкладок сверху
+    val uiPrefs = remember { context.getSharedPreferences("funpay_prefs", Context.MODE_PRIVATE) }
+    var showSections by remember { mutableStateOf(uiPrefs.getBoolean("control_show_sections", false)) }
+    val showAll = !showSections
+    // номер строки в списке: сверху шапка и поиск (плюс вкладки, если разделы показаны)
+    val itemsPerTab = listOf(5, 6, 4, 4, 5)
+    fun listIndexOf(tabIdx: Int, itemIdx: Int) =
+        if (showAll) 2 + itemsPerTab.take(tabIdx).sum() + itemIdx else 3 + itemIdx
     var searchQuery by rememberSaveable { mutableStateOf("") }
 
 
@@ -2700,7 +2728,7 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
         kotlinx.coroutines.delay(100)
 
 
-        val targetIndex = 3 + itemIdxInTab
+        val targetIndex = listIndexOf(tabIdx, itemIdxInTab)
         try { listState.animateScrollToItem(targetIndex) } catch (_: Exception) {}
     }
 
@@ -2708,11 +2736,10 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
             contentPadding = PaddingValues(vertical = 12.dp)
         ) {
             item {
-                ControlHeroCard(
+                Box(Modifier.padding(bottom = 10.dp)) { ControlHeroCard(
                     theme = theme,
                     appFullyDisabled = appFullyDisabled,
                     busyEnabled = busySettings.enabled,
@@ -2728,7 +2755,8 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
                         prefs.edit().putBoolean("app_fully_disabled", newValue).apply()
                         if (newValue) {
                             prefs.edit().putBoolean("app_fully_disabled_prev_autostart", autoStartOnBoot).putBoolean("app_fully_disabled_prev_push", pushNotifications).apply()
-                            try { context.stopService(Intent(context, FunPayService::class.java)) } catch (_: Exception) {}
+                            // гасим не только сервис, но и сторожей, задачи перезапуска и динамическую аватарку
+                            AppPower.shutdownBackground(context)
                             autoStartOnBoot = false; repository.setSetting("auto_start_on_boot", false)
                             pushNotifications = false; repository.setSetting("push_notifications", false)
                             try { val nm = context.getSystemService(NotificationManager::class.java); nm?.cancelAll() } catch (_: Exception) {}
@@ -2742,50 +2770,67 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(Intent(context, FunPayService::class.java))
                                 else context.startService(Intent(context, FunPayService::class.java))
                             } catch (_: Exception) {}
+                            AppPower.restoreBackground(context, repository)
                             Toast.makeText(context, "Приложение снова работает.", Toast.LENGTH_SHORT).show()
                         }
                     }
-                )
+                ) }
             }
             item {
-                ControlSearchBar(
-                    query = searchQuery,
-                    theme = theme,
-                    foundInTab = highlightTabName,
-                    onChange = { searchQuery = it }
-                )
+                Box(Modifier.padding(bottom = 12.dp)) {
+                    ControlSearchBar(
+                        query = searchQuery,
+                        theme = theme,
+                        foundInTab = highlightTabName,
+                        onChange = { searchQuery = it },
+                        sectionsOn = showSections,
+                        onToggleSections = {
+                            showSections = !showSections
+                            uiPrefs.edit().putBoolean("control_show_sections", showSections).apply()
+                        }
+                    )
+                }
             }
-            item {
-                ControlTabBar(
-                    tabs = tabs,
-                    activeCounts = tabActiveCounts,
-                    selected = selectedTab,
-                    theme = theme,
-                    onSelect = { selectedTab = it }
-                )
+            if (showSections) item {
+                Box(Modifier.padding(bottom = 10.dp)) {
+                    ControlTabBar(
+                        tabs = tabs,
+                        activeCounts = tabActiveCounts,
+                        selected = selectedTab,
+                        theme = theme,
+                        onSelect = { selectedTab = it }
+                    )
+                }
             }
 
 
-            if (selectedTab == 0) {
-                item {
+            if (showAll || selectedTab == 0) {
+                item { SettingGroupRow(theme, GroupPos.FIRST) {
+                    SettingSheetItem(theme, "Push-уведомления", "Уведомления о новых сообщениях", Icons.Default.Notifications, pushNotifications) {
                     SettingCard("Push-уведомления", "Уведомления о новых сообщениях", pushNotifications, Icons.Default.Notifications, theme) {
                         pushNotifications = !pushNotifications
                         repository.setSetting("push_notifications", pushNotifications)
                     }
-                }
-                item {
+                    }
+                } }
+                item { SettingGroupRow(theme, GroupPos.MIDDLE) {
+                    SettingSheetItem(theme, "Автозапуск после перезагрузки", "Запускать сервис при включении телефона", Icons.Default.Power, autoStartOnBoot) {
                     SettingCard("Автозапуск после перезагрузки", "Запускать сервис при включении телефона", autoStartOnBoot, Icons.Default.Power, theme) {
                         autoStartOnBoot = !autoStartOnBoot
                         repository.setSetting("auto_start_on_boot", autoStartOnBoot)
                     }
-                }
-                item {
+                    }
+                } }
+                item { SettingGroupRow(theme, GroupPos.MIDDLE) {
+                    SettingSheetItem(theme, "Всегда онлайн", "Пингует FunPay каждые 4 минуты", Icons.Default.Wifi, alwaysOnline) {
                     SettingCard("Всегда онлайн", "Пингует FunPay каждые 4 минуты — аккаунт всегда показывает статус «онлайн»", alwaysOnline, Icons.Default.Wifi, theme) {
                         alwaysOnline = !alwaysOnline
                         repository.setSetting("always_online", alwaysOnline)
                     }
-                }
-                item {
+                    }
+                } }
+                item { SettingGroupRow(theme, GroupPos.MIDDLE) {
+                    SettingSheetItem(theme, "Режим занятости", if (busySettings.enabled) "Включён, часть функций на паузе" else "Выключен", Icons.Default.DoNotDisturb, busySettings.enabled) {
                     BusyModeCard(settings = busySettings,
                         onToggle = {
                             val nowEnabled = !busySettings.enabled
@@ -2793,16 +2838,18 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
                             busySettings = u; ChatFolderManager.saveBusyMode(context, u)
                         },
                         onConfigure = { showBusyDialog = true }, theme = theme)
-                }
-                item {
+                    }
+                } }
+                item { SettingGroupRow(theme, GroupPos.LAST) {
 
-                    Box(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(theme.borderRadius.dp)).background(ThemeManager.parseColor(theme.surfaceColor).copy(alpha = theme.containerOpacity))) {
+                    SettingSheetItem(theme, "Расписание занятости", "Включает режим занятости по времени", Icons.Default.Schedule, scheduleSettings.enabled) {
+                    Box(modifier = Modifier.fillMaxWidth().settingCardBg(theme)) {
                         Column(modifier = Modifier.padding(16.dp)) {
                             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Default.Schedule, null, tint = ThemeManager.parseColor(theme.accentColor), modifier = Modifier.size(28.dp))
+                                SettingIconTile(Icons.Default.Schedule)
                                 Spacer(Modifier.width(14.dp))
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text("Расписание занятости", fontWeight = FontWeight.Bold, color = ThemeManager.parseColor(theme.textPrimaryColor), fontSize = 14.sp)
+                                    Text("Расписание занятости", fontSize = 16.sp, color = ThemeManager.parseColor(theme.textPrimaryColor))
                                     Text(
                                         "Автоматически включает режим занятости в указанное время (рабочее время, перерыв, вечер, ночь).",
                                         fontSize = 11.sp, color = ThemeManager.parseColor(theme.textSecondaryColor), lineHeight = 14.sp
@@ -2820,7 +2867,7 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
                                     )
                                 )
                             }
-                            if (scheduleSettings.enabled) {
+                            if (scheduleSettings.enabled || LocalInSettingSheet.current) {
                                 Spacer(Modifier.height(8.dp))
                                 Text(
                                     if (scheduleSettings.slots.isEmpty()) "Слотов ещё нет — добавьте хотя бы один."
@@ -2836,42 +2883,50 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
                             }
                         }
                     }
-                }
+                    }
+                } }
             }
 
 
-            if (selectedTab == 1) {
-                item {
+            if (showAll || selectedTab == 1) {
+                item { SettingGroupRow(theme, GroupPos.FIRST) {
+                    SettingSheetItem(theme, "Автоответ", "Быстрые ответы на сообщения", Icons.Default.AutoAwesome, autoResponse) {
                     Box(modifier = Modifier.fillMaxWidth().alpha(if (!isAllowed("autoResp")) 0.4f else 1f)) {
                         Column {
                             SettingCard("Автоответ", "Быстрые ответы на сообщения", autoResponse, Icons.Default.AutoAwesome, theme) {
                                 if (isAllowed("autoResp")) { autoResponse = !autoResponse; repository.setSetting("auto_response", autoResponse) }
                             }
-                            if (autoResponse) {
+                            if (autoResponse || LocalInSettingSheet.current) {
                                 Button(onClick = { if (isAllowed("autoResp")) showDialog = "commands" },
-                                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = ThemeManager.parseColor(theme.surfaceColor), contentColor = ThemeManager.parseColor(theme.textPrimaryColor))
+                                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp).height(42.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = ThemeManager.parseColor(theme.accentColor).copy(alpha = 0.12f), contentColor = ThemeManager.parseColor(theme.textPrimaryColor))
                                 ) { Text("Настроить команды", color = ThemeManager.parseColor(theme.textPrimaryColor)) }
                             }
                         }
                     }
-                }
-                item {
+                    }
+                } }
+                item { SettingGroupRow(theme, GroupPos.MIDDLE) {
+                    SettingSheetItem(theme, "Приветствие", "Автоматически здороваться с покупателями", Icons.Default.WavingHand, greetingSettings.enabled) {
                     Box(modifier = Modifier.fillMaxWidth().alpha(if (!isAllowed("greeting")) 0.4f else 1f)) {
                         Column {
                             SettingCard("Приветствие", "Автоматически здороваться с покупателями", greetingSettings.enabled, Icons.Default.WavingHand, theme) {
                                 if (isAllowed("greeting")) { greetingSettings = greetingSettings.copy(enabled = !greetingSettings.enabled); repository.saveGreetingSettings(greetingSettings) }
                             }
-                            if (greetingSettings.enabled) {
+                            if (greetingSettings.enabled || LocalInSettingSheet.current) {
                                 Button(onClick = { if (isAllowed("greeting")) showDialog = "greeting" },
-                                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = ThemeManager.parseColor(theme.surfaceColor), contentColor = ThemeManager.parseColor(theme.textPrimaryColor))
+                                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp).height(42.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = ThemeManager.parseColor(theme.accentColor).copy(alpha = 0.12f), contentColor = ThemeManager.parseColor(theme.textPrimaryColor))
                                 ) { Text("Настроить приветствие", color = ThemeManager.parseColor(theme.textPrimaryColor)) }
                             }
                         }
                     }
-                }
-                item {
+                    }
+                } }
+                item { SettingGroupRow(theme, GroupPos.MIDDLE) {
+                    SettingSheetItem(theme, "Автоответ на отзывы", "Автоматически отвечать на отзывы", Icons.Default.Star, reviewSettings.enabled) {
                     Box(modifier = Modifier.fillMaxWidth().alpha(if (busySettings.enabled) 0.4f else 1f)) {
                         Column {
                             SettingCard("Автоответ на отзывы", "Автоматически отвечать на отзывы", reviewSettings.enabled, Icons.Default.Star, theme) {
@@ -2880,10 +2935,11 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
                                     reviewSettings = s; repository.saveReviewReplySettings(s)
                                 }
                             }
-                            if (reviewSettings.enabled) {
+                            if (reviewSettings.enabled || LocalInSettingSheet.current) {
                                 Button(onClick = { if (!busySettings.enabled) showDialog = "review_settings" },
-                                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = ThemeManager.parseColor(theme.surfaceColor), contentColor = ThemeManager.parseColor(theme.textPrimaryColor))
+                                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp).height(42.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = ThemeManager.parseColor(theme.accentColor).copy(alpha = 0.12f), contentColor = ThemeManager.parseColor(theme.textPrimaryColor))
                                 ) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Icon(if (reviewSettings.useAi) Icons.Default.AutoAwesome else Icons.Default.List, null, tint = ThemeManager.parseColor(theme.accentColor), modifier = Modifier.size(16.dp))
@@ -2894,14 +2950,16 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
                             }
                         }
                     }
-                }
-                item {
+                    }
+                } }
+                item { SettingGroupRow(theme, GroupPos.MIDDLE) {
                     var bonusSettingsState by remember { mutableStateOf(repository.getFeedbackBonusSettings()) }
 
 
                     LaunchedEffect(showDialog) {
                         if (showDialog == null) bonusSettingsState = repository.getFeedbackBonusSettings()
                     }
+                    SettingSheetItem(theme, "Бонусы за отзыв", "Отдельные правила-бонусы под разные лоты", Icons.Default.CardGiftcard, bonusSettingsState.enabled) {
                     Box(modifier = Modifier.fillMaxWidth().alpha(if (busySettings.enabled) 0.4f else 1f)) {
                         Column {
                             SettingCard(
@@ -2917,11 +2975,12 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
                                     repository.saveFeedbackBonusSettings(s)
                                 }
                             }
-                            if (bonusSettingsState.enabled) {
+                            if (bonusSettingsState.enabled || LocalInSettingSheet.current) {
                                 Button(
                                     onClick = { if (!busySettings.enabled) showDialog = "feedback_bonus" },
-                                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = ThemeManager.parseColor(theme.surfaceColor), contentColor = ThemeManager.parseColor(theme.textPrimaryColor))
+                                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp).height(42.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = ThemeManager.parseColor(theme.accentColor).copy(alpha = 0.12f), contentColor = ThemeManager.parseColor(theme.textPrimaryColor))
                                 ) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Icon(
@@ -2943,15 +3002,17 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
                             }
                         }
                     }
-                }
-                item {
-                    Box(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(theme.borderRadius.dp)).background(ThemeManager.parseColor(theme.surfaceColor).copy(alpha = theme.containerOpacity))) {
+                    }
+                } }
+                item { SettingGroupRow(theme, GroupPos.MIDDLE) {
+                    SettingSheetItem(theme, "Нечиталка", "Какие сообщения приложению читать, а какие нет", Icons.Default.VisibilityOff, null, onOpen = { showReadMarkDialog = true }) {
+                    Box(modifier = Modifier.fillMaxWidth().settingCardBg(theme)) {
                         Column(modifier = Modifier.padding(16.dp)) {
                             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Default.VisibilityOff, null, tint = ThemeManager.parseColor(theme.accentColor), modifier = Modifier.size(28.dp))
+                                SettingIconTile(Icons.Default.VisibilityOff)
                                 Spacer(Modifier.width(14.dp))
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text("Нечиталка", fontWeight = FontWeight.Bold, color = ThemeManager.parseColor(theme.textPrimaryColor), fontSize = 14.sp)
+                                    Text("Нечиталка", fontSize = 16.sp, color = ThemeManager.parseColor(theme.textPrimaryColor))
                                     Text(
                                         "Детальная настройка, какие сообщения приложению читать, а какие нет",
                                         fontSize = 11.sp, color = ThemeManager.parseColor(theme.textSecondaryColor), lineHeight = 14.sp
@@ -2965,10 +3026,13 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
                             }
                         }
                     }
-                }
-                item {
-                    val aiVarIsPro = LicenseManager.isProActive()
-                    Box(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(theme.borderRadius.dp)).background(ThemeManager.parseColor(theme.surfaceColor).copy(alpha = theme.containerOpacity))) {
+                    }
+                } }
+                item { SettingGroupRow(theme, GroupPos.LAST) {
+                    // PRO или открыто рекламой на 5 минут
+                    val aiVarIsPro = accessTick.let { LicenseManager.hasAccess(PremiumFeature.AI_VARIABLES) }
+                    SettingSheetItem(theme, "ИИ-переменные", if (aiVarIsPro) "Что ИИ видит при переработке текста" else "Только для подписчиков PRO", Icons.Default.Psychology, null) {
+                    Box(modifier = Modifier.fillMaxWidth().settingCardBg(theme)) {
                         Column(modifier = Modifier.padding(16.dp)) {
                             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                 Box {
@@ -2992,7 +3056,7 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
                                 }
                                 Spacer(Modifier.width(14.dp))
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text("ИИ-переменные", fontWeight = FontWeight.Bold, color = ThemeManager.parseColor(theme.textPrimaryColor), fontSize = 14.sp)
+                                    Text("ИИ-переменные", fontSize = 16.sp, color = ThemeManager.parseColor(theme.textPrimaryColor))
                                     Text(
                                         if (aiVarIsPro) "Управляй данными, которые ИИ видит при переработке текста"
                                         else "Только для подписчиков PRO",
@@ -3017,12 +3081,14 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
                             }
                         }
                     }
-                }
+                    }
+                } }
             }
 
 
-            if (selectedTab == 2) {
-                item {
+            if (showAll || selectedTab == 2) {
+                item { SettingGroupRow(theme, GroupPos.FIRST) {
+                    SettingSheetItem(theme, "Просьба отзыва", "Писать сообщение после подтверждения заказа", Icons.Default.ThumbUp, confirmSettings.enabled) {
                     Box(modifier = Modifier.fillMaxWidth().alpha(if (busySettings.enabled) 0.4f else 1f)) {
                         Column {
                             SettingCard("Просьба отзыва", "Писать сообщение после подтверждения заказа", confirmSettings.enabled, Icons.Default.ThumbUp, theme) {
@@ -3031,23 +3097,28 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
                                     confirmSettings = s; repository.saveOrderConfirmSettings(s)
                                 }
                             }
-                            if (confirmSettings.enabled) {
+                            if (confirmSettings.enabled || LocalInSettingSheet.current) {
                                 Button(onClick = { if (!busySettings.enabled) showDialog = "confirm_settings" },
-                                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = ThemeManager.parseColor(theme.surfaceColor), contentColor = ThemeManager.parseColor(theme.textPrimaryColor))
+                                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp).height(42.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = ThemeManager.parseColor(theme.accentColor).copy(alpha = 0.12f), contentColor = ThemeManager.parseColor(theme.textPrimaryColor))
                                 ) { Text("Настроить текст", color = ThemeManager.parseColor(theme.textPrimaryColor)) }
                             }
                         }
                     }
-                }
-                item {
+                    }
+                } }
+                item { SettingGroupRow(theme, GroupPos.MIDDLE) {
+                    SettingSheetItem(theme, "Напоминание покупателю", "Напомнить подтвердить заказ", Icons.Default.Timer, reminderSettings.enabled) {
                     OrderReminderCard(
                         settings = reminderSettings, theme = theme,
                         onToggle = { reminderSettings = reminderSettings.copy(enabled = !reminderSettings.enabled); repository.saveOrderReminderSettings(reminderSettings) },
                         onConfigure = { showDialog = "order_reminder" }
                     )
-                }
-                item {
+                    }
+                } }
+                item { SettingGroupRow(theme, GroupPos.MIDDLE) {
+                    SettingSheetItem(theme, "Авто-тикет в ТП", "Подтверждение заказов через поддержку FunPay", Icons.Default.ConfirmationNumber, autoTicketSettings.enabled) {
                     AutoTicketCard(
                         settings = autoTicketSettings, isSending = isSendingTickets, lastResult = ticketSendResult, theme = theme,
                         onToggle = {
@@ -3079,8 +3150,10 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
                         },
                         onOpenSupport = onNavigateToSupport
                     )
-                }
-                item {
+                    }
+                } }
+                item { SettingGroupRow(theme, GroupPos.LAST) {
+                    SettingSheetItem(theme, "Авто-возврат", "Возврат денег при плохом отзыве на дешёвый товар", Icons.Default.MoneyOff, refundSettings.enabled) {
                     Box(modifier = Modifier.fillMaxWidth().alpha(if (busySettings.enabled) 0.4f else 1f)) {
                         Column {
                             PremiumSettingCard("Авто-возврат", "Возврат денег при плохом отзыве на дешёвый товар", refundSettings.enabled, Icons.Default.MoneyOff, theme, feature = PremiumFeature.AUTO_REFUND) {
@@ -3089,26 +3162,29 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
                                     refundSettings = s; repository.saveAutoRefundSettings(s)
                                 }
                             }
-                            if (refundSettings.enabled) {
+                            if (refundSettings.enabled || LocalInSettingSheet.current) {
                                 Button(onClick = { if (!busySettings.enabled) showDialog = "refund_settings" },
-                                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = ThemeManager.parseColor(theme.surfaceColor), contentColor = ThemeManager.parseColor(theme.textPrimaryColor))
+                                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp).height(42.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = ThemeManager.parseColor(theme.accentColor).copy(alpha = 0.12f), contentColor = ThemeManager.parseColor(theme.textPrimaryColor))
                                 ) { Text("Настроить условия", color = ThemeManager.parseColor(theme.textPrimaryColor)) }
                             }
                         }
                     }
-                }
+                    }
+                } }
             }
 
 
-            if (selectedTab == 3) {
-                item {
+            if (showAll || selectedTab == 3) {
+                item { SettingGroupRow(theme, GroupPos.FIRST) {
+                    SettingSheetItem(theme, "Автоподнятие", "Поднимать лоты автоматически", Icons.Default.TrendingUp, raiseEnabled) {
                     Box(modifier = Modifier.fillMaxWidth().alpha(if (!isAllowed("raise")) 0.4f else 1f)) {
                         Column {
                             SettingCard("Автоподнятие", "Поднимать лоты автоматически", raiseEnabled, Icons.Default.TrendingUp, theme) {
                                 if (isAllowed("raise")) { raiseEnabled = !raiseEnabled; repository.setSetting("raise_enabled", raiseEnabled) }
                             }
-                            if (raiseEnabled) {
+                            if (raiseEnabled || LocalInSettingSheet.current) {
                                 Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
 
 
@@ -3152,10 +3228,12 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
                             }
                         }
                     }
-                }
-                item {
+                    }
+                } }
+                item { SettingGroupRow(theme, GroupPos.MIDDLE) {
                     var autoDeliverySettings by remember { mutableStateOf(AutoDeliveryManager.getSettings(context)) }
 
+                    SettingSheetItem(theme, "Автовыдача 24/7", if (autoDeliverySettings.enabled) "Активна, лотов: ${autoDeliverySettings.lots.size}" else "Выключена", Icons.Default.FlashOn, autoDeliverySettings.enabled) {
                     AutoDeliveryCard(
                         settings = autoDeliverySettings,
                         theme = theme,
@@ -3173,8 +3251,10 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
                             else showPremiumFor = PremiumFeature.AUTO_DELIVERY
                         }
                     )
-                }
-                item {
+                    }
+                } }
+                item { SettingGroupRow(theme, GroupPos.MIDDLE) {
+                    SettingSheetItem(theme, "XD Dumper", "Авто-демпинг цен конкурентов", Icons.Default.TrendingDown, dumperSettings.enabled) {
                     Box(modifier = Modifier.fillMaxWidth().alpha(if (busySettings.enabled) 0.4f else 1f)) {
                         Column {
                             StrictProOnlySettingCard(
@@ -3185,18 +3265,21 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
                                 },
                                 onProRequired = { navController.navigate("donations"); Toast.makeText(context, "Эта функция доступна только в PRO версии!", Toast.LENGTH_SHORT).show() }
                             )
-                            if (dumperSettings.enabled && LicenseManager.isProActive()) {
+                            if ((dumperSettings.enabled || LocalInSettingSheet.current) && LicenseManager.isProActive()) {
                                 Button(onClick = { if (!busySettings.enabled) navController.navigate("xd_dumper") },
-                                    modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = ThemeManager.parseColor(theme.surfaceColor), contentColor = ThemeManager.parseColor(theme.textPrimaryColor))
+                                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp).height(42.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = ThemeManager.parseColor(theme.accentColor).copy(alpha = 0.12f), contentColor = ThemeManager.parseColor(theme.textPrimaryColor))
                                 ) { Text("Настроить лоты для демпинга", color = ThemeManager.parseColor(theme.textPrimaryColor)) }
                             }
                         }
                     }
-                }
-                item {
+                    }
+                } }
+                item { SettingGroupRow(theme, GroupPos.LAST) {
                     val concurentEnabled = remember { mutableStateOf(ConcurentManager.getSettings(context).enabled) }
-                    val concurentIsPro = LicenseManager.isProActive()
+                    // PRO или открыто рекламой на 5 минут (раньше реклама открывала доступ, а строка его не видела)
+                    val concurentIsPro = accessTick.let { LicenseManager.hasAccess(PremiumFeature.CONCURENT) }
 
                     val prefsLocal = context.getSharedPreferences("funpay_prefs", Context.MODE_PRIVATE)
                     LaunchedEffect(Unit) {
@@ -3204,7 +3287,8 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
                             if (concurentIsPro) showDialog = "concurent"
                         }
                     }
-                    Box(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(theme.borderRadius.dp)).background(ThemeManager.parseColor(theme.surfaceColor).copy(alpha = theme.containerOpacity))) {
+                    SettingSheetItem(theme, "Concurent", if (concurentIsPro) "Автопубликации в общих чатах FunPay" else "Только для подписчиков PRO", Icons.Default.Campaign, concurentEnabled.value && concurentIsPro) {
+                    Box(modifier = Modifier.fillMaxWidth().settingCardBg(theme)) {
                         Column(modifier = Modifier.padding(16.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Box {
@@ -3228,7 +3312,7 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
                                 }
                                 Spacer(Modifier.width(16.dp))
                                 Column(Modifier.weight(1f)) {
-                                    Text("Concurent", fontWeight = FontWeight.Bold, color = ThemeManager.parseColor(theme.textPrimaryColor))
+                                    Text("Concurent", fontSize = 16.sp, color = ThemeManager.parseColor(theme.textPrimaryColor))
                                     Text(
                                         when {
                                             !concurentIsPro -> "Только для подписчиков PRO"
@@ -3284,33 +3368,35 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
                             }
                         }
                     }
-                }
+                    }
+                } }
             }
 
 
-            if (selectedTab == 4) {
-                item {
-                    Box(modifier = Modifier.fillMaxWidth().clickable { navController.navigate("catalog") }.clip(RoundedCornerShape(theme.borderRadius.dp)).background(ThemeManager.parseColor(theme.surfaceColor).copy(alpha = theme.containerOpacity)).border(1.dp, ThemeManager.parseColor(theme.accentColor).copy(0.3f), RoundedCornerShape(theme.borderRadius.dp))) {
+            if (showAll || selectedTab == 4) {
+                item { SettingGroupRow(theme, GroupPos.FIRST) {
+                    Box(modifier = Modifier.fillMaxWidth().clickable { navController.navigate("catalog") }.settingCardBg(theme).border(1.dp, ThemeManager.parseColor(theme.accentColor).copy(0.3f), RoundedCornerShape(theme.borderRadius.dp))) {
                         Row(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.CloudDownload, contentDescription = null, tint = ThemeManager.parseColor(theme.accentColor), modifier = Modifier.size(32.dp))
+                            SettingIconTile(Icons.Default.CloudDownload)
                             Spacer(modifier = Modifier.width(16.dp))
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("Каталог готовых шаблонов", fontWeight = FontWeight.Bold, color = ThemeManager.parseColor(theme.textPrimaryColor))
-                                Text("Скачивай и делись автоответами, шаблонами, настройками ИИ и оформлениями текстов.", fontSize = 12.sp, color = ThemeManager.parseColor(theme.textSecondaryColor), lineHeight = 14.sp)
+                                Text("Каталог готовых шаблонов", fontSize = 16.sp, color = ThemeManager.parseColor(theme.textPrimaryColor))
+                                Text("Скачивай и делись автоответами, шаблонами, настройками ИИ и оформлениями текстов.", fontSize = 13.sp, lineHeight = 17.sp, color = ThemeManager.parseColor(theme.textSecondaryColor))
                             }
                             Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null, tint = ThemeManager.parseColor(theme.textSecondaryColor))
                         }
                     }
-                }
-                item {
+                } }
+                item { SettingGroupRow(theme, GroupPos.MIDDLE) {
                     val floodFolders = remember { ChatFolderManager.getFolders(context) }
-                    Box(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(theme.borderRadius.dp)).background(ThemeManager.parseColor(theme.surfaceColor).copy(alpha = theme.containerOpacity))) {
+                    SettingSheetItem(theme, "Секретный чат FunPay", "Общий чат funpay.com/chat/?node=flood в списке чатов", Icons.Default.Forum, floodSettings.enabled) {
+                    Box(modifier = Modifier.fillMaxWidth().settingCardBg(theme)) {
                         Column(modifier = Modifier.padding(16.dp)) {
                             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Default.VisibilityOff, null, tint = ThemeManager.parseColor(theme.accentColor), modifier = Modifier.size(28.dp))
+                                SettingIconTile(Icons.Default.VisibilityOff)
                                 Spacer(Modifier.width(14.dp))
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text("Секретный чат FunPay", fontWeight = FontWeight.Bold, color = ThemeManager.parseColor(theme.textPrimaryColor), fontSize = 14.sp)
+                                    Text("Секретный чат FunPay", fontSize = 16.sp, color = ThemeManager.parseColor(theme.textPrimaryColor))
                                     Text(
                                         "Общий чат по ссылке funpay.com/chat/?node=flood. В обычном списке его нет — добавим сами.",
                                         fontSize = 11.sp, color = ThemeManager.parseColor(theme.textSecondaryColor), lineHeight = 14.sp
@@ -3329,7 +3415,7 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
                                 )
                             }
 
-                            if (floodSettings.enabled) {
+                            if (floodSettings.enabled || LocalInSettingSheet.current) {
                                 Spacer(Modifier.height(10.dp))
 
 
@@ -3394,12 +3480,13 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
                             }
                         }
                     }
-                }
-                item {
-                    Box(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(theme.borderRadius.dp)).background(ThemeManager.parseColor(theme.surfaceColor).copy(alpha = theme.containerOpacity))) {
+                    }
+                } }
+                item { SettingGroupRow(theme, GroupPos.MIDDLE) {
+                    Box(modifier = Modifier.fillMaxWidth().settingCardBg(theme)) {
                         Column(modifier = Modifier.padding(16.dp)) {
                             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Default.ShortText, null, tint = ThemeManager.parseColor(theme.accentColor), modifier = Modifier.size(32.dp))
+                                SettingIconTile(Icons.Default.ShortText)
                                 Spacer(Modifier.width(16.dp))
                                 Text("Шаблоны сообщений", fontWeight = FontWeight.Bold, color = ThemeManager.parseColor(theme.textPrimaryColor), modifier = Modifier.weight(1f))
                                 Button(onClick = { showDialog = "templates" }, colors = ButtonDefaults.buttonColors(containerColor = ThemeManager.parseColor(theme.surfaceColor), contentColor = ThemeManager.parseColor(theme.textPrimaryColor))) {
@@ -3407,15 +3494,15 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
                                 }
                             }
                             Spacer(Modifier.height(6.dp))
-                            Text("Быстрая вставка готовых фраз в чате", fontSize = 12.sp, color = ThemeManager.parseColor(theme.textSecondaryColor))
+                            Text("Быстрая вставка готовых фраз в чате", fontSize = 13.sp, lineHeight = 17.sp, color = ThemeManager.parseColor(theme.textSecondaryColor))
                         }
                     }
-                }
-                item {
+                } }
+                item { SettingGroupRow(theme, GroupPos.MIDDLE) {
                     Box(modifier = Modifier.fillMaxWidth().clickable {
                         if (LicenseManager.hasAccess(PremiumFeature.AOS)) navController.navigate("aos_settings")
                         else showPremiumFor = PremiumFeature.AOS
-                    }.clip(RoundedCornerShape(theme.borderRadius.dp)).background(ThemeManager.parseColor(theme.surfaceColor).copy(alpha = theme.containerOpacity))) {
+                    }.settingCardBg(theme)) {
                         Row(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
                             val aosUnlocked = LicenseManager.hasAccess(PremiumFeature.AOS)
                             Box {
@@ -3437,7 +3524,7 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
                             }
                             Spacer(modifier = Modifier.width(16.dp))
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("Always On Screen (AOS)", fontWeight = FontWeight.Bold, color = ThemeManager.parseColor(theme.textPrimaryColor))
+                                Text("Always On Screen (AOS)", fontSize = 16.sp, color = ThemeManager.parseColor(theme.textPrimaryColor))
                                 Text(
                                     if (aosUnlocked) "Использовать старый телефон как дисплей статистики"
                                     else "PRO или разблокировка через рекламу",
@@ -3448,21 +3535,20 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
                             Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null, tint = ThemeManager.parseColor(theme.textSecondaryColor))
                         }
                     }
-                }
-                item {
-                    Box(modifier = Modifier.fillMaxWidth().clickable { navController.navigate("rmthub_search") }.clip(RoundedCornerShape(theme.borderRadius.dp)).background(ThemeManager.parseColor(theme.surfaceColor).copy(alpha = theme.containerOpacity))) {
+                } }
+                item { SettingGroupRow(theme, GroupPos.LAST) {
+                    Box(modifier = Modifier.fillMaxWidth().clickable { navController.navigate("rmthub_search") }.settingCardBg(theme)) {
                         Row(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.Public, contentDescription = null, tint = Color(0xFF288CD7), modifier = Modifier.size(32.dp))
+                            SettingIconTile(Icons.Default.Public)
                             Spacer(modifier = Modifier.width(16.dp))
                             Column(modifier = Modifier.weight(1f)) {
-                                Text("Глобальный поиск пользователей", fontWeight = FontWeight.Bold, color = ThemeManager.parseColor(theme.textPrimaryColor))
-                                Text("Поиск по нику через API RMTHub.com", fontSize = 12.sp, color = ThemeManager.parseColor(theme.textSecondaryColor))
+                                Text("Глобальный поиск пользователей", fontSize = 16.sp, color = ThemeManager.parseColor(theme.textPrimaryColor))
+                                Text("Поиск по нику через API RMTHub.com", fontSize = 13.sp, lineHeight = 17.sp, color = ThemeManager.parseColor(theme.textSecondaryColor))
                             }
                             Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null, tint = ThemeManager.parseColor(theme.textSecondaryColor))
                         }
                     }
-                }
-                item { Spacer(Modifier.height(8.dp)) }
+                } }
             }
 
             item { Spacer(Modifier.height(80.dp)) }
@@ -3479,8 +3565,8 @@ fun ControlView(navController: NavController, repository: FunPayRepository, them
             hsl[2] = (hsl[2] + 0.18f).coerceIn(0.4f, 0.85f)
             Color(androidx.core.graphics.ColorUtils.HSLToColor(hsl))
         }
-        currentMatch?.let { (_, itemIdxInTab) ->
-            val targetIndex = 3 + itemIdxInTab
+        currentMatch?.let { (tabIdx, itemIdxInTab) ->
+            val targetIndex = listIndexOf(tabIdx, itemIdxInTab)
             val visibleItem = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == targetIndex }
             if (visibleItem != null) {
                 val density = androidx.compose.ui.platform.LocalDensity.current
@@ -3676,7 +3762,10 @@ fun ControlSearchBar(
     query: String,
     theme: AppTheme,
     foundInTab: String? = null,
-    onChange: (String) -> Unit
+    onChange: (String) -> Unit,
+    /** null: без кнопки разделов */
+    sectionsOn: Boolean? = null,
+    onToggleSections: () -> Unit = {}
 ) {
     val textPrimary = ThemeManager.parseColor(theme.textPrimaryColor)
     val textSecondary = ThemeManager.parseColor(theme.textSecondaryColor)
@@ -3717,6 +3806,15 @@ fun ControlSearchBar(
                     Icons.Default.Close, null,
                     tint = textSecondary,
                     modifier = Modifier.size(18.dp).clickable { onChange("") }
+                )
+            }
+            if (sectionsOn != null) {
+                // разделы вкл/выкл: подсвечена, когда функции разбиты по вкладкам
+                Spacer(Modifier.width(10.dp))
+                Icon(
+                    Icons.AutoMirrored.Filled.Sort, if (sectionsOn) "Без разделов" else "По разделам",
+                    tint = if (sectionsOn) accent else textSecondary.copy(alpha = 0.6f),
+                    modifier = Modifier.size(20.dp).clip(CircleShape).clickable(onClick = onToggleSections)
                 )
             }
         }
@@ -3853,7 +3951,7 @@ fun AutoTicketCard(
                 Text(result, fontSize = 12.sp, color = resultColor, modifier = Modifier.fillMaxWidth().background(resultColor.copy(alpha = 0.08f), RoundedCornerShape(6.dp)).padding(8.dp))
                 Spacer(Modifier.height(8.dp))
             }
-            if (settings.enabled) {
+            if (settings.enabled || LocalInSettingSheet.current) {
                 Text("Заказы старше ${settings.orderAgeHours}ч · до ${settings.maxOrdersPerTicket} в тикете · лимит ${settings.dailyLimit}/день · авто каждые ${settings.autoIntervalHours}ч",
                     fontSize = 11.sp, color = textSecondary, modifier = Modifier.fillMaxWidth().background(textSecondary.copy(alpha = 0.06f), RoundedCornerShape(6.dp)).padding(8.dp))
                 Spacer(Modifier.height(10.dp))
@@ -3957,7 +4055,7 @@ fun OrderReminderCard(settings: OrderReminderSettings, theme: AppTheme, onToggle
                 }
                 Switch(checked = settings.enabled, onCheckedChange = { onToggle() }, colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = accent))
             }
-            if (settings.enabled) {
+            if (settings.enabled || LocalInSettingSheet.current) {
                 Spacer(Modifier.height(8.dp))
                 HorizontalDivider(color = textSecondary.copy(alpha = 0.12f))
                 Spacer(Modifier.height(8.dp))
@@ -4929,17 +5027,21 @@ fun AutoRefundDialog(repository: FunPayRepository, theme: AppTheme, onDismiss: (
 
 @Composable
 fun SettingCard(title: String, desc: String, enabled: Boolean, icon: ImageVector, theme: AppTheme, onToggle: () -> Unit) {
-    Box(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(theme.borderRadius.dp)).background(ThemeManager.parseColor(theme.surfaceColor).copy(alpha = theme.containerOpacity))) {
-        Row(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(icon, null, tint = if (enabled) ThemeManager.parseColor(theme.accentColor) else ThemeManager.parseColor(theme.textSecondaryColor), modifier = Modifier.size(32.dp))
+    // строка настройки: цветная плашка со значком, название, пояснение и переключатель; нажатие по строке тоже переключает
+    Box(modifier = Modifier.fillMaxWidth().settingCardBg(theme).clickable { onToggle() }) {
+        Row(modifier = Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(start = 16.dp, end = 10.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            SettingIconTile(icon, on = enabled)
             Spacer(modifier = Modifier.width(16.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text(title, fontWeight = FontWeight.Bold, color = ThemeManager.parseColor(theme.textPrimaryColor))
-                Text(desc, fontSize = 12.sp, color = ThemeManager.parseColor(theme.textSecondaryColor))
+                Text(title, fontSize = 16.sp, color = ThemeManager.parseColor(theme.textPrimaryColor), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(desc, fontSize = 13.sp, lineHeight = 17.sp, color = ThemeManager.parseColor(theme.textSecondaryColor))
             }
-            Switch(checked = enabled, onCheckedChange = { onToggle() }, colors = SwitchDefaults.colors(
-                checkedThumbColor = ThemeManager.parseColor(theme.accentColor),
-                checkedTrackColor = ThemeManager.parseColor(theme.accentColor).copy(alpha = 0.5f)
+            Switch(checked = enabled, onCheckedChange = { onToggle() }, modifier = Modifier.scale(0.82f), colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.White,
+                checkedTrackColor = ThemeManager.parseColor(theme.accentColor),
+                uncheckedBorderColor = Color.Transparent,
+                uncheckedThumbColor = Color.White,
+                uncheckedTrackColor = ThemeManager.parseColor(theme.textSecondaryColor).copy(alpha = 0.35f)
             ))
         }
     }
@@ -6209,9 +6311,11 @@ fun ChatDetailScreen(chatId: String, username: String, repository: FunPayReposit
                 }
             }
     ) {
+        // шапка чата: "стекло" (полупрозрачный градиент и светлая кромка), без размытия, поэтому не грузит отрисовку
+        val headerGlass = remember(theme) { glassColors(theme) }
         Surface(
-            color = ThemeManager.parseColor(theme.surfaceColor),
-            modifier = Modifier.fillMaxWidth()
+            color = Color.Transparent,
+            modifier = Modifier.fillMaxWidth().glass(androidx.compose.ui.graphics.RectangleShape, headerGlass, rim = 0.6.dp)
         ) {
             Column {
                 Row(
@@ -6632,6 +6736,8 @@ fun ChatDetailScreen(chatId: String, username: String, repository: FunPayReposit
                 .weight(1f)
                 .fillMaxWidth()
         ) {
+            // узор на фоне переписки (если своих обоев нет)
+            ChatBackdrop(theme, Modifier.matchParentSize())
             LazyColumn(
                 state = listState,
                 modifier = Modifier
@@ -6920,6 +7026,8 @@ fun ChatDetailScreen(chatId: String, username: String, repository: FunPayReposit
 
         // ===== Поле ввода в стиле Telegram: "пилюля" + круглая кнопка отправки =====
         val inputPill = if (palette.isLight) Color.White else ThemeManager.dialogSurface(theme)
+        // поле ввода плавает над перепиской: стекло плотнее обычного, чтобы текст под ним не мешал читать
+        val inputGlass = remember(theme) { glassColors(theme).let { g -> g.copy(top = g.top.copy(alpha = 0.94f), bottom = g.bottom.copy(alpha = 0.9f)) } }
         val iconTint = palette.secondary
         Column(
             modifier = Modifier
@@ -6940,8 +7048,8 @@ fun ChatDetailScreen(chatId: String, username: String, repository: FunPayReposit
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 48.dp)
-                        .shadow(1.5.dp, RoundedCornerShape(24.dp), clip = true)
-                        .background(inputPill),
+                        .glass(RoundedCornerShape(24.dp), inputGlass)
+                        .clip(RoundedCornerShape(24.dp)),
                     verticalAlignment = Alignment.Bottom
                 ) {
                     // слева — шаблоны (как кнопка эмодзи в Telegram)
@@ -9550,36 +9658,43 @@ fun ChatFolderTabs(
     onManageFolders: () -> Unit,
     theme: AppTheme
 ) {
+    // Папки: вкладки в стеклянной "пилюле", выбранная цветом акцента
     val accent = ThemeManager.parseColor(theme.accentColor)
     val textSecondary = ThemeManager.parseColor(theme.textSecondaryColor)
-    val surface = ThemeManager.parseColor(theme.surfaceColor)
     val all = listOf(null to "Все") + folders.map { it.id as String? to it.name }
+    val glass = remember(theme) { glassColors(theme) }
 
     Row(
-        modifier = Modifier.fillMaxWidth().height(36.dp).horizontalScroll(rememberScrollState()),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 10.dp, end = 4.dp, top = 2.dp, bottom = 2.dp)
+            .height(40.dp)
+            .glass(RoundedCornerShape(50), glass)
+            .clip(RoundedCornerShape(50))
+            .horizontalScroll(rememberScrollState()),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Spacer(Modifier.width(8.dp))
+        Spacer(Modifier.width(6.dp))
         all.forEach { (fid, fname) ->
             val selected = fid == selectedFolderId
-            val bg by animateColorAsState(if (selected) accent.copy(alpha = 0.18f) else Color.Transparent, label = "tb")
             val tc by animateColorAsState(if (selected) accent else textSecondary, label = "tt")
             Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(bg)
+                    .fillMaxHeight()
+                    .padding(vertical = 4.dp)
+                    .clip(RoundedCornerShape(50))
                     .clickable { onFolderSelected(fid) }
-                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .padding(horizontal = 12.dp),
+                contentAlignment = Alignment.Center
             ) {
-                Text(fname, fontSize = 13.sp, color = tc, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1)
+                Text(fname, fontSize = 15.sp, color = tc, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium, maxLines = 1)
             }
-            Spacer(Modifier.width(4.dp))
         }
         Box(
-            modifier = Modifier.size(26.dp).clip(CircleShape).background(surface.copy(alpha = 0.5f)).clickable { onManageFolders() },
+            modifier = Modifier.padding(start = 2.dp).size(28.dp).clip(CircleShape).clickable { onManageFolders() },
             contentAlignment = Alignment.Center
         ) {
-            Icon(Icons.Default.Add, null, tint = textSecondary, modifier = Modifier.size(15.dp))
+            Icon(Icons.Default.Add, "Папки", tint = textSecondary, modifier = Modifier.size(17.dp))
         }
         Spacer(Modifier.width(8.dp))
     }
@@ -9593,24 +9708,28 @@ fun BusyModeCard(settings: BusyModeSettings, onToggle: () -> Unit, onConfigure: 
         label = "bc"
     )
     val borderColor by animateColorAsState(if (settings.enabled) busyColor else Color.Transparent, label = "bb")
-    val cardH by animateDpAsState(if (settings.enabled) 80.dp else 68.dp, label = "bh")
+    val grouped = LocalSettingGroup.current
+    val cardH by animateDpAsState(if (grouped) 60.dp else if (settings.enabled) 80.dp else 68.dp, label = "bh")
 
     Box(modifier = Modifier
         .fillMaxWidth()
         .height(cardH)
-        .border(if (settings.enabled) 1.5.dp else 0.dp, borderColor, RoundedCornerShape(theme.borderRadius.dp)).clip(RoundedCornerShape(theme.borderRadius.dp)).background(cardColor)) {
-        Row(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Default.DoNotDisturb, null, tint = if (settings.enabled) busyColor else ThemeManager.parseColor(theme.textSecondaryColor), modifier = Modifier.size(26.dp))
-            Spacer(Modifier.width(14.dp))
+        .then(
+            if (grouped) Modifier.background(if (settings.enabled) busyColor.copy(alpha = 0.10f) else Color.Transparent)
+            else Modifier.border(if (settings.enabled) 1.5.dp else 0.dp, borderColor, RoundedCornerShape(theme.borderRadius.dp)).clip(RoundedCornerShape(theme.borderRadius.dp)).background(cardColor)
+        )) {
+        Row(modifier = Modifier.fillMaxSize().padding(start = 16.dp, end = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            SettingIconTile(Icons.Default.DoNotDisturb, on = settings.enabled)
+            Spacer(Modifier.width(16.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text("Режим занятости", fontWeight = FontWeight.Bold, color = ThemeManager.parseColor(theme.textPrimaryColor), fontSize = 15.sp)
+                Text("Режим занятости", color = ThemeManager.parseColor(theme.textPrimaryColor), fontSize = 16.sp)
                 Text(
                     if (settings.enabled) "Активен · функции заморожены" else "Выключен",
                     color = if (settings.enabled) busyColor else ThemeManager.parseColor(theme.textSecondaryColor),
-                    fontSize = 12.sp
+                    fontSize = 13.sp
                 )
             }
-            if (settings.enabled) {
+            if (settings.enabled || LocalInSettingSheet.current) {
                 IconButton(onClick = onConfigure) {
                     Icon(Icons.Default.Settings, null, tint = busyColor, modifier = Modifier.size(20.dp))
                 }
@@ -9618,7 +9737,12 @@ fun BusyModeCard(settings: BusyModeSettings, onToggle: () -> Unit, onConfigure: 
             Switch(
                 checked = settings.enabled,
                 onCheckedChange = { onToggle() },
-                colors = SwitchDefaults.colors(checkedThumbColor = busyColor, checkedTrackColor = busyColor.copy(alpha = 0.4f))
+                modifier = Modifier.scale(0.82f),
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color.White, checkedTrackColor = busyColor,
+                    uncheckedBorderColor = Color.Transparent, uncheckedThumbColor = Color.White,
+                    uncheckedTrackColor = ThemeManager.parseColor(theme.textSecondaryColor).copy(alpha = 0.35f)
+                )
             )
         }
     }
@@ -11605,6 +11729,9 @@ fun SalesScreen(
                         }
                     }
 
+
+                    // продажи по играм и категориям за период, с процентом сотрудникам
+                    item { SalesBreakdownCard(allSales, theme, isFullLoad) }
 
                     item {
                         Row(

@@ -19,6 +19,9 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.Spring
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -278,65 +281,57 @@ fun ChatModeSegmentedControl(
     theme: AppTheme,
     modifier: Modifier = Modifier
 ) {
+    // Переключатель как стеклянная "пилюля" с подсветкой выбранного: анимируется только при переключении
     val accent = ThemeManager.parseColor(theme.accentColor)
+    val textPrimary = ThemeManager.parseColor(theme.textPrimaryColor)
     val textSecondary = ThemeManager.parseColor(theme.textSecondaryColor)
-
-    Row(
+    val glass = remember(theme) { glassColors(theme) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    // "Общий" можно спрятать удалённо (public-chat.json → display)
+    val showGlobal = remember { GlobalChatApi.cachedConfig(context).display }
+    val tabs = buildList {
+        add(ChatListMode.PERSONAL to "Личные")
+        add(ChatListMode.GAMES to "Игровые")
+        if (showGlobal) add(ChatListMode.GLOBAL to "Общий")
+    }
+    val idx = tabs.indexOfFirst { it.first == mode }.coerceAtLeast(0)
+    val pill = RoundedCornerShape(50)
+    androidx.compose.foundation.layout.BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
-            
-            .padding(horizontal = 16.dp, vertical = 0.dp)
-            .padding(top = 2.dp, bottom = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.Center
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .height(38.dp)
+            .glass(pill, glass)
     ) {
-        val context = androidx.compose.ui.platform.LocalContext.current
-        // "ОБЩИЙ" можно спрятать удалённо (public-chat.json → display)
-        val showGlobal = remember { GlobalChatApi.cachedConfig(context).display }
-        val tabs = buildList {
-            add(ChatListMode.PERSONAL to "ЛИЧНЫЕ")
-            add(ChatListMode.GAMES to "ИГРОВЫЕ")
-            if (showGlobal) add(ChatListMode.GLOBAL to "ОБЩИЙ")
-        }
-        val stretch = if (tabs.size > 2) 1.3f else 1.6f
-        tabs.forEachIndexed { idx, pair ->
-            val (m, label) = pair
-
-            key(m) {
-                val selected = mode == m
-                val tc by animateColorAsState(
-                    targetValue = if (selected) accent else textSecondary.copy(alpha = 0.4f),
-                    animationSpec = tween(160),
-                    label = "segtc"
-                )
-
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(4.dp))
-                        .clickable { onModeChanged(m) }
-                        
-                        .padding(horizontal = 12.dp, vertical = 2.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = label,
-                        color = tc,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Black,
-                        maxLines = 1,
+        val segW = maxWidth / tabs.size
+        val x by androidx.compose.animation.core.animateDpAsState(segW * idx, spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMediumLow), label = "seg")
+        Box(
+            Modifier
+                .offset(x = x)
+                .width(segW)
+                .fillMaxHeight()
+                .padding(3.dp)
+                .clip(pill)
+                .background(accent.copy(alpha = if (ThemeManager.isLight(theme)) 0.14f else 0.24f))
+                .border(0.8.dp, accent.copy(alpha = 0.35f), pill)
+        )
+        Row(Modifier.fillMaxSize()) {
+            tabs.forEach { (m, label) ->
+                key(m) {
+                    val selected = mode == m
+                    val tc by animateColorAsState(if (selected) accent else textSecondary, tween(160), label = "segtc")
+                    Box(
                         modifier = Modifier
-                            .layout { measurable, constraints ->
-                                val placeable = measurable.measure(constraints)
-                                val scaledWidth = (placeable.width * stretch).toInt()
-                                layout(scaledWidth, placeable.height) {
-                                    placeable.placeRelative((scaledWidth - placeable.width) / 2, 0)
-                                }
-                            }
-                            .graphicsLayer { scaleX = stretch }
-                    )
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .clip(pill)
+                            .clickable { onModeChanged(m) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(label, color = if (selected) tc else lerp(tc, textPrimary, 0.15f), fontSize = 14.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium, maxLines = 1)
+                    }
                 }
-
-                if (idx < tabs.lastIndex) Spacer(Modifier.width(if (tabs.size > 2) 6.dp else 16.dp))
             }
         }
     }

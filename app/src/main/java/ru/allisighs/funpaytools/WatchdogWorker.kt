@@ -9,7 +9,7 @@ import java.util.concurrent.TimeUnit
 class WatchdogWorker(private val context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result {
         val repository = FunPayRepository(context)
-        if (repository.hasAuth() && repository.getSetting("auto_start_on_boot")) {
+        if (!AppPower.isOff(context) && repository.hasAuth() && repository.getSetting("auto_start_on_boot")) {
             val serviceIntent = Intent(context, FunPayService::class.java)
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

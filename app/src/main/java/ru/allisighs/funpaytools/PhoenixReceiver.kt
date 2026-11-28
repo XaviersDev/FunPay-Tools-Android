@@ -11,7 +11,7 @@ class PhoenixReceiver : BroadcastReceiver() {
             intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) {
 
             val repository = FunPayRepository(context)
-            if (repository.hasAuth() && repository.getSetting("auto_start_on_boot")) {
+            if (!AppPower.isOff(context) && repository.hasAuth() && repository.getSetting("auto_start_on_boot")) {
                 val serviceIntent = Intent(context, FunPayService::class.java)
                 try {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

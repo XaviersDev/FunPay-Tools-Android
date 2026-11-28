@@ -16,6 +16,7 @@ import android.os.Build
 
 object ServiceStarter {
     fun startSafely(context: Context) {
+        if (AppPower.isOff(context)) return
         val serviceIntent = Intent(context, FunPayService::class.java)
         try {
             

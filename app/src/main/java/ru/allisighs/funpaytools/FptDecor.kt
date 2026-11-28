@@ -3,6 +3,7 @@ package ru.allisighs.funpaytools
 import coil.compose.AsyncImage
 import java.io.File
 import okhttp3.Request
+import org.json.JSONArray
 import org.json.JSONObject
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -29,10 +30,11 @@ import kotlinx.coroutines.launch
  * Кто что носит: decor.json на GitHub сайта (его пишет воркер fpt-promo). Картинки: funpay.tools/decor/.
  */
 object FptDecor {
-    const val BASE = "https://funpay.tools/decor/"
+    // jsDelivr (копия папки decor с GitHub), как в расширении и на компьютере: не тратим лимит Vercel
+    const val BASE = "https://cdn.jsdelivr.net/gh/XaviersDev/FunPayTools-Site@main/decor/"
 
-    data class Frame(val id: Int, val name: String, val file: String)
-    data class Banner(val id: Int, val name: String, val file: String, val ar: Float)
+    data class Frame(val id: Int, val name: String, val file: String, val sale: Boolean = true, val new: Boolean = false, val pack: String = "")
+    data class Banner(val id: Int, val name: String, val file: String, val ar: Float, val sale: Boolean = true, val new: Boolean = false, val pack: String = "")
     /** Доля аватарки от размера картинки рамки и сдвиг центра (замерено по картинкам). */
     data class Ring(val k: Float, val dx: Float, val dy: Float)
 
@@ -82,6 +84,79 @@ object FptDecor {
         Ring(0.705f, -0.020f, -0.055f), Ring(0.705f, 0.020f, -0.051f),
     )
 
+    // ---------------------------------------------------------------- каталог из сети
+    // decor/catalog.json на GitHub сайта: новые рамки и баннеры без обновления приложения.
+    // Встроенные списки выше остаются запасными, из сети только добавляется и уточняется.
+    private val CAT_URLS = listOf(
+        "https://raw.githubusercontent.com/XaviersDev/FunPayTools-Site/main/decor/catalog.json",
+        "https://cdn.jsdelivr.net/gh/XaviersDev/FunPayTools-Site@main/decor/catalog.json",
+    )
+    private data class Catalog(val frames: List<Frame>, val banners: List<Banner>, val rings: Map<Int, Ring>)
+
+    @Volatile private var cat = Catalog(FRAMES, BANNERS, RING.mapIndexed { i, r -> i + 1 to r }.toMap())
+
+    /** Рамки и баннеры каталога (встроенные плюс пришедшие из сети). */
+    val frames: List<Frame> get() = cat.frames
+    val banners: List<Banner> get() = cat.banners
+
+    private val FILE_RX = Regex("^(frames|banners)/[a-z0-9_]+\\.webp$")
+    private val PACK_RX = Regex("^[A-Za-z0-9_-]{1,32}$")
+
+    private fun parseCatalog(body: String): Catalog? = try {
+        val o = JSONObject(body)
+        val fr = FRAMES.associateBy { it.id }.toMutableMap()
+        val rings = RING.mapIndexed { i, r -> i + 1 to r }.toMap().toMutableMap()
+        val bn = BANNERS.associateBy { it.id }.toMutableMap()
+        fun JSONObject.item(dir: String): Triple<Int, String, String>? {
+            val id = optInt("id", 0)
+            val file = optString("file")
+            if (id !in 1..999 || !FILE_RX.matches(file) || !file.startsWith("$dir/")) return null
+            return Triple(id, optString("name").take(48).ifBlank { "№$id" }, file)
+        }
+        val fa: JSONArray = o.getJSONArray("frames")
+        for (i in 0 until fa.length()) {
+            val x = fa.optJSONObject(i) ?: continue
+            val (id, name, file) = x.item("frames") ?: continue
+            val g = x.optJSONArray("ring")
+            if (g != null && g.length() == 3) {
+                val r = Ring(g.optDouble(0).toFloat(), g.optDouble(1).toFloat(), g.optDouble(2).toFloat())
+                if (r.k in 0.3f..1f && kotlin.math.abs(r.dx) <= 0.25f && kotlin.math.abs(r.dy) <= 0.25f) rings[id] = r
+            }
+            if (rings[id] == null) continue        // без геометрии кольца новую рамку не показываем: аватарка встанет криво
+            val pack = x.optString("pack").takeIf { PACK_RX.matches(it) } ?: ""
+            fr[id] = Frame(id, name, file, x.optBoolean("sale", true), x.optBoolean("new", false), pack)
+        }
+        val ba = o.optJSONArray("banners")
+        if (ba != null) for (i in 0 until ba.length()) {
+            val x = ba.optJSONObject(i) ?: continue
+            val (id, name, file) = x.item("banners") ?: continue
+            val ar = x.optDouble("ar", 0.0).toFloat()
+            if (ar !in 3f..40f) continue
+            val pack = x.optString("pack").takeIf { PACK_RX.matches(it) } ?: ""
+            bn[id] = Banner(id, name, file, ar, x.optBoolean("sale", true), x.optBoolean("new", false), pack)
+        }
+        Catalog(fr.values.sortedBy { it.id }, bn.values.sortedBy { it.id }, rings)
+    } catch (e: Exception) { null }
+
+    private val catFile: File get() = File(PlatformBridge.filesDir, "decor_catalog.json")
+    private var catAt = 0L
+
+    private suspend fun refreshCatalog() {
+        if (System.currentTimeMillis() - catAt < 30 * 60_000L) return
+        for (u in CAT_URLS) {
+            try {
+                val resp = ApiFactory.shared.newCall(Request.Builder().url("$u?t=${System.currentTimeMillis()}").build()).execute()
+                if (!resp.isSuccessful) continue
+                val body = resp.body?.string() ?: continue
+                val c = parseCatalog(body) ?: continue
+                try { catFile.writeText(body) } catch (_: Exception) {}
+                catAt = System.currentTimeMillis()
+                if (c != cat) { cat = c; bump() }
+                break
+            } catch (_: Exception) {}
+        }
+    }
+
     private val URLS = listOf(
         "https://raw.githubusercontent.com/XaviersDev/FunPayTools-Site/main/decor.json",
         "https://cdn.jsdelivr.net/gh/XaviersDev/FunPayTools-Site@main/decor.json",
@@ -96,10 +171,10 @@ object FptDecor {
     /** Меняется при каждой загрузке: composable-ы перерисовываются. */
     val version = mutableIntStateOf(0)
 
-    fun frameUrl(id: Int): String = FRAMES.firstOrNull { it.id == id }?.let { BASE + it.file } ?: ""
-    fun bannerUrl(id: Int): String = BANNERS.firstOrNull { it.id == id }?.let { BASE + it.file } ?: ""
-    fun bannerAr(id: Int): Float = BANNERS.firstOrNull { it.id == id }?.ar ?: 14f
-    fun ring(id: Int): Ring? = RING.getOrNull(id - 1)
+    fun frameUrl(id: Int): String = cat.frames.firstOrNull { it.id == id }?.let { BASE + it.file } ?: ""
+    fun bannerUrl(id: Int): String = cat.banners.firstOrNull { it.id == id }?.let { BASE + it.file } ?: ""
+    fun bannerAr(id: Int): Float = cat.banners.firstOrNull { it.id == id }?.ar ?: 14f
+    fun ring(id: Int): Ring? = cat.rings[id]
 
     private val cacheFile: File get() = File(PlatformBridge.filesDir, "decor.json")
 
@@ -119,8 +194,10 @@ object FptDecor {
         if (loaded) return
         loaded = true
         try { if (cacheFile.exists()) parse(cacheFile.readText())?.let { map = it; bump() } } catch (_: Exception) {}
+        try { if (catFile.exists()) parseCatalog(catFile.readText())?.let { cat = it; bump() } } catch (_: Exception) {}
         appScope.launch(Dispatchers.IO) {
             while (true) {
+                refreshCatalog()
                 refreshNow()
                 delay(10 * 60_000L)
             }

@@ -13,6 +13,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -26,6 +27,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -76,7 +78,15 @@ private data class FptPlan(val key: String, val label: String, val price: String
 private data class FptNick(val name: String, val paid: Boolean)
 
 @Composable
-fun FptAccountScreen(repository: FunPayRepository, theme: AppTheme, navController: NavController) {
+fun FptAccountScreen(
+    repository: FunPayRepository,
+    theme: AppTheme,
+    navController: NavController,
+    /** Шапка общего профиля: получает выбранные рамку и баннер (для живого превью) и переход к украшениям */
+    top: (@Composable (frame: Int, banner: Int, onDecor: () -> Unit) -> Unit)? = null,
+    /** Что показать в самом низу (кнопка выхода в общем профиле) */
+    bottom: (@Composable () -> Unit)? = null
+) {
     val scope = rememberCoroutineScope()
     val accent = ThemeManager.parseColor(theme.accentColor)
     val text1 = ThemeManager.parseColor(theme.textPrimaryColor)
@@ -334,11 +344,31 @@ fun FptAccountScreen(repository: FunPayRepository, theme: AppTheme, navControlle
         )
     }
 
+    val listState = rememberLazyListState()
+    // "Украшения" в шапке: прокрутка к рамкам и баннерам (без входа к описанию возможностей аккаунта)
+    val goDecor: () -> Unit = {
+        scope.launch {
+            val total = listState.layoutInfo.totalItemsCount
+            val idx = total - 2 - (if (bottom != null) 1 else 0)
+            if (idx >= 0) listState.animateScrollToItem(idx)
+        }
+    }
+
     LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        if (top != null) {
+            item(key = "top") { top(pickFrame, pickBanner, goDecor) }
+            item(key = "fpt_title") {
+                Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text("FunPay Tools", color = text1, fontWeight = FontWeight.Bold, fontSize = 16.sp, modifier = Modifier.weight(1f))
+                    if (tgSession.isNotEmpty()) IconButton(onClick = { reload() }, enabled = !loading) { Icon(Icons.Default.Refresh, null, tint = text2) }
+                }
+            }
+        } else
         // ---------- шапка
         item {
             Card {
@@ -571,9 +601,12 @@ fun FptAccountScreen(repository: FunPayRepository, theme: AppTheme, navControlle
                                         Text("Нет", color = text2, fontSize = 12.sp)
                                     }
                                 }
-                                items(FptDecor.FRAMES) { f ->
+                                // в продаже или уже выбранное; новинки первыми
+                                items(FptDecor.frames.filter { it.sale || it.id == pickFrame }.sortedBy { !it.new }, key = { it.id }) { f ->
                                     DecorTile(selected = pickFrame == f.id, accent = accent, onClick = { pickFrame = f.id }) {
                                         AsyncImage(model = FptDecor.BASE + f.file, contentDescription = f.name, modifier = Modifier.fillMaxSize().padding(4.dp))
+                                        if (f.new) Text("NEW", color = Color(0xFF1A1400), fontSize = 8.sp, fontWeight = FontWeight.ExtraBold,
+                                            modifier = Modifier.align(Alignment.TopEnd).padding(2.dp).background(Color(0xFFFFD34D), RoundedCornerShape(4.dp)).padding(horizontal = 3.dp))
                                     }
                                 }
                             }
@@ -581,7 +614,7 @@ fun FptAccountScreen(repository: FunPayRepository, theme: AppTheme, navControlle
                                 Text("Баннер: ${rightLabel("banner")}", color = text2, fontSize = 12.sp, modifier = Modifier.weight(1f))
                                 if (!hasRight("banner")) TextButton(enabled = !busy && payStep == 0, onClick = { payProduct = "banner"; payStep = 1; payState = "" }) { Text("Купить $priceBanner ₽", color = accent, fontSize = 12.sp) }
                             }
-                            if (pickBanner > 0) Text("Выбран: " + FptDecor.BANNERS.firstOrNull { it.id == pickBanner }?.name.orEmpty(), color = text1, fontSize = 13.sp)
+                            if (pickBanner > 0) Text("Выбран: " + FptDecor.banners.firstOrNull { it.id == pickBanner }?.name.orEmpty(), color = text1, fontSize = 13.sp)
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Box(
                                     Modifier.fillMaxWidth().height(28.dp).clip(RoundedCornerShape(8.dp))
@@ -589,7 +622,7 @@ fun FptAccountScreen(repository: FunPayRepository, theme: AppTheme, navControlle
                                         .clickable { pickBanner = 0 },
                                     contentAlignment = Alignment.Center
                                 ) { Text("Без баннера", color = text2, fontSize = 12.sp) }
-                                FptDecor.BANNERS.forEach { b ->
+                                FptDecor.banners.filter { it.sale || it.id == pickBanner }.sortedBy { !it.new }.forEach { b ->
                                     AsyncImage(
                                         model = FptDecor.BASE + b.file,
                                         contentDescription = b.name,
@@ -625,12 +658,13 @@ fun FptAccountScreen(repository: FunPayRepository, theme: AppTheme, navControlle
                 }
             }
         }
+        if (bottom != null) item(key = "bottom") { bottom() }
         item { Spacer(Modifier.height(24.dp)) }
     }
 }
 
 @Composable
-private fun DecorTile(selected: Boolean, accent: Color, onClick: () -> Unit, content: @Composable () -> Unit) {
+private fun DecorTile(selected: Boolean, accent: Color, onClick: () -> Unit, content: @Composable BoxScope.() -> Unit) {
     Box(
         Modifier.size(72.dp).clip(RoundedCornerShape(12.dp))
             .border(BorderStroke(if (selected) 2.dp else 1.dp, if (selected) accent else accent.copy(alpha = 0.15f)), RoundedCornerShape(12.dp))

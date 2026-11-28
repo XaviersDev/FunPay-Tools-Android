@@ -39,6 +39,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
+import androidx.navigation.NavController
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -283,6 +284,9 @@ private fun resolveAvatarText(el: DynAvatarElement, profile: UserProfile?, autoG
 
 object DynamicAvatarManager {
     private var job: Job? = null
+
+    /** Остановить фоновую смену аватарки (полное выключение приложения). */
+    fun stop() { job?.cancel(); job = null }
     suspend fun tickFromService(
         context: Context,
         repository: FunPayRepository,
@@ -328,6 +332,7 @@ object DynamicAvatarManager {
     }
 
     fun startOrUpdate(context: Context, repository: FunPayRepository) {
+        if (AppPower.isOff(context)) { stop(); return }
         val prefs = context.getSharedPreferences("dynamic_avatar_prefs", Context.MODE_PRIVATE)
         val settingsJson = prefs.getString("settings", null)
         val settings = try { Gson().fromJson(settingsJson, DynamicAvatarSettings::class.java) } catch (e: Exception) { null }
@@ -578,40 +583,77 @@ private fun copyUriToInternalStorage(context: Context, uri: Uri, fileName: Strin
 
 
 
+/**
+ * Единый профиль: сверху шапка FunPay (баннер, аватарка с рамкой, ник, рейтинг и быстрые кнопки),
+ * ниже баланс и статистика, затем всё про аккаунт FunPay Tools (PRO, ники, рамки, баннеры) и выход.
+ */
 @Composable
 fun ProfileScreen(
     repository: FunPayRepository,
     theme: AppTheme,
+    navController: NavController,
     onOpenTariffs: () -> Unit,
     onOpenLots: () -> Unit,
     onLogout: () -> Unit
 ) {
+    val st = rememberFunPayProfileState(repository)
     val scope = rememberCoroutineScope()
+    if (st.showDynamicAvatarDialog) {
+        DynamicAvatarDialog(
+            repository = repository, theme = theme, profile = st.profile,
+            onDismiss = { st.showDynamicAvatarDialog = false },
+            onProfileUpdateNeeded = { scope.launch { try { st.profile = repository.getSelfProfileUpdated() } catch (e: Exception) {} } }
+        )
+    }
+    FptAccountScreen(
+        repository = repository,
+        theme = theme,
+        navController = navController,
+        top = { frame, banner, onDecor ->
+            FunPayProfileBlock(st, repository, theme, frame, banner, onOpenTariffs, onOpenLots, onDecor)
+        },
+        bottom = {
+            Button(onClick = onLogout, modifier = Modifier.fillMaxWidth().height(42.dp), colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFB71C1C).copy(alpha = 0.15f)), shape = RoundedCornerShape(12.dp), elevation = ButtonDefaults.buttonElevation(0.dp)) {
+                Icon(Icons.AutoMirrored.Filled.Logout, null, tint = Color(0xFFE53935), modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Выйти из аккаунта", color = Color(0xFFE53935), fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            }
+        }
+    )
+}
+
+/** Данные профиля FunPay для шапки: загружаются один раз и переживают прокрутку списка. */
+class FunPayProfileState {
+    var profile by mutableStateOf<UserProfile?>(null)
+    var isLoading by mutableStateOf(true)
+    var localSales by mutableStateOf<List<FunPayRepository.SaleItem>>(emptyList())
+    var showDynamicAvatarDialog by mutableStateOf(false)
+    var currentTime by mutableLongStateOf(System.currentTimeMillis())
+    var frozenInfo by mutableStateOf<FrozenFunds?>(null)
+}
+
+@Composable
+fun rememberFunPayProfileState(repository: FunPayRepository): FunPayProfileState {
     val context = LocalContext.current
-    var profile by remember { mutableStateOf<UserProfile?>(null) }
-    var isLoading by remember { mutableStateOf(true) }
-    var localSales by remember { mutableStateOf(repository.cachedSales) }
-    var showDynamicAvatarDialog by remember { mutableStateOf(false) }
-    val activeAccount = repository.getActiveAccount()
-    val accountKey = activeAccount?.id ?: "none"
-    var currentTime by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    val st = remember { FunPayProfileState().apply { localSales = repository.cachedSales } }
+    val accountKey = repository.getActiveAccount()?.id ?: "none"
     // Заморозка по «Финансам» (продажи и покупки), обновляется раз в минуту
-    var frozenInfo by remember(accountKey) { mutableStateOf<FrozenFunds?>(null) }
     LaunchedEffect(accountKey) {
+        st.frozenInfo = null
         while (true) {
-            repository.loadFrozenFunds()?.let { frozenInfo = it }
+            repository.loadFrozenFunds()?.let { st.frozenInfo = it }
             delay(60_000)
         }
     }
 
     LaunchedEffect(Unit) {
         DynamicAvatarManager.startOrUpdate(context, repository)
-        while (true) { delay(60000); currentTime = System.currentTimeMillis() }
+        while (true) { delay(60000); st.currentTime = System.currentTimeMillis() }
     }
 
     LaunchedEffect(accountKey) {
-        isLoading = true
-        try { profile = repository.getSelfProfileUpdated() } catch (e: Exception) { profile = null } finally { isLoading = false }
+        st.isLoading = true
+        try { st.profile = repository.getSelfProfileUpdated() } catch (e: Exception) { st.profile = null } finally { st.isLoading = false }
 
         if (!repository.isSalesFullLoaded) {
             withContext(Dispatchers.IO) {
@@ -625,27 +667,44 @@ fun ProfileScreen(
                     val newOrders = page.filter { it.orderId !in existingIds }
                     if (newOrders.isEmpty() && page.isNotEmpty()) { repository.isSalesFullLoaded = true; break }
                     buf.addAll(newOrders); token = next
-                    val newList = buf.toList(); repository.cachedSales = newList; localSales = newList
+                    val newList = buf.toList(); repository.cachedSales = newList; st.localSales = newList
                     if (next == null) { repository.isSalesFullLoaded = true; break }
                     delay(400)
                 }
             }
-        } else { localSales = repository.cachedSales }
+        } else { st.localSales = repository.cachedSales }
     }
+    return st
+}
 
-    if (showDynamicAvatarDialog) {
-        DynamicAvatarDialog(
-            repository = repository, theme = theme, profile = profile,
-            onDismiss = { showDynamicAvatarDialog = false },
-            onProfileUpdateNeeded = { scope.launch { try { profile = repository.getSelfProfileUpdated() } catch (e: Exception) {} } }
-        )
-    }
+@Composable
+private fun FunPayProfileBlock(
+    st: FunPayProfileState,
+    repository: FunPayRepository,
+    theme: AppTheme,
+    frame: Int,
+    banner: Int,
+    onOpenTariffs: () -> Unit,
+    onOpenLots: () -> Unit,
+    onDecor: () -> Unit
+) {
+    // всё состояние живёт уровнем выше: шапка в ленивом списке выгружается при прокрутке,
+    // и без этого профиль заново грузился бы каждый раз, когда к нему возвращаешься
+    val scope = rememberCoroutineScope()
+    var profile by st::profile
+    var isLoading by st::isLoading
+    val localSales = st.localSales
+    var showDynamicAvatarDialog by st::showDynamicAvatarDialog
+    val currentTime = st.currentTime
+    val frozenInfo = st.frozenInfo
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    Box(modifier = Modifier.fillMaxWidth()) {
         if (isLoading) {
-            CircularProgressIndicator(modifier = Modifier.align(Alignment.Center), color = ThemeManager.parseColor(theme.accentColor))
+            Box(Modifier.fillMaxWidth().height(220.dp), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = ThemeManager.parseColor(theme.accentColor))
+            }
         } else if (profile == null) {
-            Column(modifier = Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
+            Column(modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Icon(Icons.Default.ErrorOutline, null, tint = ThemeManager.parseColor(theme.textSecondaryColor), modifier = Modifier.size(48.dp))
                 Spacer(modifier = Modifier.height(16.dp))
                 Text("Не удалось загрузить профиль", color = ThemeManager.parseColor(theme.textSecondaryColor))
@@ -671,46 +730,22 @@ fun ProfileScreen(
             val nextUnlock: Pair<Double, Long>? = merged.second
             val activeSum = max(0.0, totalBalanceVal - frozenSum)
 
-            Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+            Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
 
-                Box(modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(theme.borderRadius.dp))
-                    .background(ThemeManager.parseColor(theme.surfaceColor))
-                ) {
-                    Column {
-                    FptProfileBanner(uid = user.id, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 16.dp))
-                    Row(modifier = Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Box {
-                            FramedAvatar(uid = user.id, name = user.username, size = 72.dp) { AsyncImage(model = user.avatarUrl, contentDescription = null, modifier = Modifier.size(72.dp).clip(CircleShape).border(2.dp, ThemeManager.parseColor(theme.accentColor).copy(alpha = 0.4f), CircleShape), contentScale = ContentScale.Crop) }
-                            Box(modifier = Modifier.size(16.dp).align(Alignment.BottomEnd).offset(x = (-6).dp, y = (-4).dp).clip(CircleShape).background(if (user.isOnline) Color(0xFF00C853) else Color.Gray).border(2.dp, ThemeManager.parseColor(theme.surfaceColor), CircleShape))
-                        }
-                        Spacer(modifier = Modifier.width(20.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(user.username, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = ThemeManager.parseColor(theme.textPrimaryColor), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Spacer(Modifier.height(4.dp))
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Default.Star, null, tint = Color(0xFFFFC107), modifier = Modifier.size(14.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("${user.rating} (${user.reviewCount} отзывов)", fontSize = 12.sp, color = ThemeManager.parseColor(theme.textSecondaryColor))
-                            }
-                            Spacer(Modifier.height(2.dp))
-                            Text(user.registeredDate, fontSize = 11.sp, color = ThemeManager.parseColor(theme.textSecondaryColor).copy(alpha = 0.8f))
-                        }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Box(modifier = Modifier.size(42.dp).clip(CircleShape).background(ThemeManager.parseColor(theme.accentColor).copy(alpha = 0.1f)).clickable { showDynamicAvatarDialog = true }, contentAlignment = Alignment.Center) {
-                            Icon(imageVector = Icons.Default.Palette, contentDescription = "Кастомизация аватарки", tint = ThemeManager.parseColor(theme.accentColor), modifier = Modifier.size(22.dp))
-                        }
-                    }
-                    }
-                }
+                ProfileHero(
+                    user = user,
+                    theme = theme,
+                    frame = frame,
+                    banner = banner,
+                    buttons = listOf(
+                        HeroAction(Icons.Default.Palette, "Аватарка") { showDynamicAvatarDialog = true },
+                        HeroAction(Icons.Default.AutoAwesome, "Украшения", onDecor),
+                        HeroAction(Icons.Default.Inventory, "Мои лоты", onOpenLots),
+                        HeroAction(Icons.Default.Diamond, "Тарифы", onOpenTariffs)
+                    )
+                )
 
                 DetailedBalanceCard(totalBalance = user.totalBalance, totalVal = totalBalanceVal, activeSum = activeSum, frozenSum = frozenSum, nextUnlock = nextUnlock, currentTime = currentTime, theme = theme, currency = balanceCurrency, waitingCount = fi?.items?.count { it.first.currency == balanceCurrency } ?: 0)
-
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    ActionGridItem(modifier = Modifier.weight(1f), title = "Тарифы", subtitle = "Доступ к PRO", icon = Icons.Default.Diamond, iconTint = Color(0xFFFFD700), bgGradient = listOf(ThemeManager.parseColor(theme.surfaceColor), androidx.compose.ui.graphics.lerp(ThemeManager.dialogSurface(theme), Color(0xFFFFC107), if (ThemeManager.isLight(theme)) 0.10f else 0.08f)), theme = theme, onClick = onOpenTariffs)
-                    ActionGridItem(modifier = Modifier.weight(1f), title = "Мои лоты", subtitle = "Управление", icon = Icons.Default.Inventory, iconTint = ThemeManager.parseColor(theme.accentColor), bgGradient = listOf(ThemeManager.parseColor(theme.surfaceColor), ThemeManager.parseColor(theme.surfaceColor).copy(alpha = 0.8f)), theme = theme, onClick = onOpenLots)
-                }
 
                 DonateEasterEggButton(theme = theme)
 
@@ -719,13 +754,82 @@ fun ProfileScreen(
                     StatMiniCard(modifier = Modifier.weight(1f), title = "Продажи", value = "${user.activeSales}", icon = Icons.Default.TrendingUp, theme = theme)
                     StatMiniCard(modifier = Modifier.weight(1f), title = "Покупки", value = "${user.activePurchases}", icon = Icons.Default.ShoppingCart, theme = theme)
                 }
+            }
+        }
+    }
+}
 
-                Spacer(modifier = Modifier.weight(1f))
+internal class HeroAction(val icon: ImageVector, val label: String, val onClick: () -> Unit)
 
-                Button(onClick = onLogout, modifier = Modifier.fillMaxWidth().height(42.dp), colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFB71C1C).copy(alpha = 0.15f)), shape = RoundedCornerShape(12.dp), elevation = ButtonDefaults.buttonElevation(0.dp)) {
-                    Icon(Icons.AutoMirrored.Filled.Logout, null, tint = Color(0xFFE53935), modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Выйти из аккаунта", color = Color(0xFFE53935), fontWeight = FontWeight.Bold, fontSize = 13.sp)
+/**
+ * Шапка профиля: баннер FunPay Tools по самому верху, под ним по центру большая аватарка с рамкой,
+ * ник (цветной, если есть), рейтинг и ряд быстрых кнопок на полупрозрачных плашках.
+ */
+@Composable
+internal fun ProfileHero(user: UserProfile, theme: AppTheme, frame: Int, banner: Int, buttons: List<HeroAction>) {
+    val accent = ThemeManager.parseColor(theme.accentColor)
+    val surface = ThemeManager.parseColor(theme.surfaceColor)
+    val text1 = ThemeManager.parseColor(theme.textPrimaryColor)
+    val text2 = ThemeManager.parseColor(theme.textSecondaryColor)
+    val light = ThemeManager.isLight(theme)
+    val shape = RoundedCornerShape(theme.borderRadius.dp)
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(Brush.verticalGradient(listOf(
+                androidx.compose.ui.graphics.lerp(surface, accent, if (light) 0.16f else 0.22f),
+                surface
+            )))
+            .padding(bottom = 14.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        // баннер всегда первым, во всю ширину шапки
+        FptProfileBanner(uid = user.id, bannerOverride = banner, modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 12.dp))
+        Spacer(Modifier.height(16.dp))
+        Box {
+            FramedAvatar(uid = user.id, name = user.username, size = 96.dp, frameOverride = frame) {
+                AsyncImage(model = user.avatarUrl, contentDescription = null, modifier = Modifier.size(96.dp).clip(CircleShape).background(accent.copy(alpha = 0.15f)), contentScale = ContentScale.Crop)
+            }
+            Box(
+                modifier = Modifier.size(18.dp).align(Alignment.BottomEnd).offset(x = (-8).dp, y = (-6).dp).clip(CircleShape)
+                    .background(if (user.isOnline) Color(0xFF00C853) else Color.Gray)
+                    .border(2.5.dp, surface.copy(alpha = 1f), CircleShape)
+            )
+        }
+        Spacer(Modifier.height(12.dp))
+        EpicNicknameText(
+            text = user.username,
+            style = LocalTextStyle.current.copy(fontSize = 22.sp, fontWeight = FontWeight.Bold, color = text1),
+            modifier = Modifier.padding(horizontal = 16.dp)
+        )
+        Spacer(Modifier.height(4.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Default.Star, null, tint = Color(0xFFFFC107), modifier = Modifier.size(15.dp))
+            Spacer(Modifier.width(4.dp))
+            Text("${user.rating} (${user.reviewCount} отзывов)", fontSize = 13.sp, color = text2)
+            Spacer(Modifier.width(8.dp))
+            Text(if (user.isOnline) "онлайн" else "не в сети", fontSize = 13.sp, color = if (user.isOnline) accent else text2)
+        }
+        if (user.registeredDate.isNotBlank()) {
+            Text(user.registeredDate, fontSize = 11.sp, color = text2.copy(alpha = 0.8f), modifier = Modifier.padding(top = 2.dp))
+        }
+        Spacer(Modifier.height(16.dp))
+        Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            buttons.forEach { b ->
+                Column(
+                    Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(if (light) Color.White.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.07f))
+                        .border(0.8.dp, if (light) accent.copy(alpha = 0.12f) else Color.White.copy(alpha = 0.08f), RoundedCornerShape(14.dp))
+                        .clickable(onClick = b.onClick)
+                        .padding(vertical = 10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Icon(b.icon, null, tint = accent, modifier = Modifier.size(22.dp))
+                    Spacer(Modifier.height(4.dp))
+                    Text(b.label, color = text1, fontSize = 11.5.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
