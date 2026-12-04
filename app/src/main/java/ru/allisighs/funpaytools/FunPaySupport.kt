@@ -86,6 +86,7 @@ class FunPaySupport(private val repository: FunPayRepository) {
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .followRedirects(false)
+        .addInterceptor(FpClientHeaders)
         .build()
 
     private val baseUrl = "https://support.funpay.com"

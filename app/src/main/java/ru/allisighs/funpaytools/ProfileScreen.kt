@@ -656,23 +656,13 @@ fun rememberFunPayProfileState(repository: FunPayRepository): FunPayProfileState
         try { st.profile = repository.getSelfProfileUpdated() } catch (e: Exception) { st.profile = null } finally { st.isLoading = false }
 
         if (!repository.isSalesFullLoaded) {
-            withContext(Dispatchers.IO) {
-                var token: String? = null
-                val buf = repository.cachedSales.toMutableList()
-                while (true) {
-                    val result = try { repository.fetchSalesPage(token) } catch (e: Exception) { null }
-                    if (result == null) break
-                    val page = result.first; val next = result.second
-                    val existingIds = buf.map { it.orderId }.toSet()
-                    val newOrders = page.filter { it.orderId !in existingIds }
-                    if (newOrders.isEmpty() && page.isNotEmpty()) { repository.isSalesFullLoaded = true; break }
-                    buf.addAll(newOrders); token = next
-                    val newList = buf.toList(); repository.cachedSales = newList; st.localSales = newList
-                    if (next == null) { repository.isSalesFullLoaded = true; break }
-                    delay(400)
-                }
+            kotlinx.coroutines.coroutineScope {
+                val watch = launch { repository.salesLive.collect { st.localSales = it } }
+                try { repository.syncSales() } catch (e: Exception) { }
+                watch.cancel()
             }
-        } else { st.localSales = repository.cachedSales }
+        }
+        st.localSales = repository.cachedSales
     }
     return st
 }

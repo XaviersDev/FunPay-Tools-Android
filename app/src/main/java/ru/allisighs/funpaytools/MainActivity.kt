@@ -1814,12 +1814,15 @@ fun DashboardScreen(navController: NavController, repository: FunPayRepository, 
     }
 
 
+    val chatsLifecycle = androidx.compose.ui.platform.LocalLifecycleOwner.current
     LaunchedEffect(accountKey) {
 
         isLoadingChats = true
         chats = emptyList()
 
         while (true) {
+            // пока приложение свёрнуто, список не опрашиваем: фоновый сервис и так следит за чатами
+            awaitForeground(chatsLifecycle)
             try {
                 refreshing = true
                 val loadedChats = repository.getChats()
@@ -6096,6 +6099,7 @@ fun ChatDetailScreen(chatId: String, username: String, repository: FunPayReposit
             chatInfo = repository.getChatInfo(chatId)
         }
         while (true) {
+            awaitForeground(lifecycleOwner)
             messages = repository.getChatHistory(chatId)
             val _otherUid = chatId.removePrefix("users-").split("-").firstOrNull() ?: ""
             parsedMessages = parseMessagesFromRepository(messages, repository, _otherUid)
@@ -11390,10 +11394,7 @@ fun SalesScreen(
     fun startLoad(isUserRefresh: Boolean = false) {
         if (isLoading) return
 
-        val alreadyFull = repository.isSalesFullLoaded
-
-
-        if (!isUserRefresh && alreadyFull && repository.cachedSales.isNotEmpty()) {
+        if (!isUserRefresh && repository.isSalesFullLoaded && repository.cachedSales.isNotEmpty()) {
             allSales = repository.cachedSales
             isFullLoad = true
             totalLoaded = allSales.size
@@ -11403,58 +11404,19 @@ fun SalesScreen(
         scope.launch {
             isLoading = true
             errorMsg = null
-
-
-            val buf = repository.cachedSales.toMutableList()
-            var token: String? = null
-
-
-
-
-            val stopOnDuplicate = alreadyFull
-
-            while (true) {
-                val result = try { repository.fetchSalesPage(token) } catch (e: Exception) {
-                    errorMsg = e.message; null
-                }
-                if (result == null) break
-
-                val page = result.first
-                val next = result.second
-
-                val existingIds = buf.map { it.orderId }.toSet()
-                val newOrders = page.filter { it.orderId !in existingIds }
-
-                if (stopOnDuplicate && newOrders.isEmpty() && page.isNotEmpty()) {
-                    repository.isSalesFullLoaded = true
-                    break
-                }
-
-                if (stopOnDuplicate && newOrders.isNotEmpty()) {
-
-                    buf.addAll(0, newOrders)
-                } else {
-
-                    buf.addAll(newOrders)
-                }
-
-
-                allSales = buf.toList()
-                totalLoaded = buf.size
-
-                token = next
-                if (next == null) {
-                    repository.isSalesFullLoaded = true
-                    break
-                }
-                delay(400)
-            }
-
-            prefs.edit().putLong("last_load", System.currentTimeMillis()).apply()
-            repository.cachedSales = allSales
+            val ok = try { repository.syncSales() } catch (e: Exception) { false }
+            allSales = repository.cachedSales
+            totalLoaded = allSales.size
             isFullLoad = repository.isSalesFullLoaded
+            if (!ok && !isFullLoad) errorMsg = "FunPay не ответил, загружено $totalLoaded. Нажмите обновить, загрузка продолжится с того же места"
+            if (ok) prefs.edit().putLong("last_load", System.currentTimeMillis()).apply()
             isLoading = false
         }
+    }
+
+    // прогресс виден, даже если историю сейчас грузит профиль или AOD
+    LaunchedEffect(Unit) {
+        repository.salesLive.collect { if (isLoading || it.size > allSales.size) { allSales = it; totalLoaded = it.size } }
     }
 
     val lastLoad = remember { prefs.getLong("last_load", 0L) }
@@ -11526,6 +11488,12 @@ fun SalesScreen(
                 if (isLoading) {
                     LinearProgressIndicator(Modifier.fillMaxWidth(),
                         color = accent, trackColor = surf)
+                } else if (!isFullLoad && allSales.isNotEmpty()) {
+                    Text(
+                        errorMsg ?: "История загружена не полностью. Нажмите обновить, чтобы догрузить",
+                        fontSize = 11.sp, color = textSec,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
+                    )
                 }
 
                 AnimatedVisibility(visible = showFilter) {

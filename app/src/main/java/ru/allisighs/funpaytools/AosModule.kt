@@ -587,25 +587,7 @@ fun AosDisplayScreen(navController: NavController, repository: FunPayRepository,
         
         withContext(Dispatchers.IO) {
             if (!repository.isSalesFullLoaded) {
-                try {
-                    var token: String? = null
-                    val buf = repository.cachedSales.toMutableList()
-                    while (true) {
-                        val result = repository.fetchSalesPage(token) ?: break
-                        val page = result.first
-                        val next = result.second
-                        val existingIds = buf.map { it.orderId }.toSet()
-                        val newOrders = page.filter { it.orderId !in existingIds }
-                        buf.addAll(newOrders)
-                        repository.cachedSales = buf.toList()
-                        token = next
-                        if (next == null) {
-                            repository.isSalesFullLoaded = true
-                            break
-                        }
-                        kotlinx.coroutines.delay(400)
-                    }
-                } catch (e: Exception) { }
+                try { repository.syncSales() } catch (e: Exception) { }
             }
         }
 
@@ -635,7 +617,7 @@ fun AosDisplayScreen(navController: NavController, repository: FunPayRepository,
     }
 
     LaunchedEffect(Unit) {
-        withContext(Dispatchers.IO) { if (!repository.isSalesFullLoaded && repository.cachedSales.isEmpty()) { try { val res = repository.fetchSalesPage(null); if (res != null) repository.cachedSales = res.first } catch (e: Exception) {} } }
+        withContext(Dispatchers.IO) { if (!repository.isSalesFullLoaded) { try { repository.syncSales() } catch (e: Exception) {} } }
         while (true) {
             try {
                 profile = repository.getSelfProfileUpdated(); unread = repository.getChats().count { it.isUnread }; val sales = repository.cachedSales; salesCount = sales.size

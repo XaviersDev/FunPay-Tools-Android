@@ -293,6 +293,13 @@ object SmartRaise {
         if (current.remove(gameId) != null) write(prefs, current)
     }
 
+    /** Убрать сроки игр, которых больше нет в профиле (иначе их старый срок в прошлом заставлял
+     *  перечитывать профиль каждые 20 секунд). */
+    fun retainOnly(prefs: SharedPreferences, gameIds: Set<Int>) {
+        val current = read(prefs)
+        if (current.keys.retainAll(gameIds)) write(prefs, current)
+    }
+
     /** Минимальный next-raise среди всех игр (для UI / выбора sleep в сервисе). */
     fun minNextAt(prefs: SharedPreferences): Long? =
         read(prefs).values.minOrNull()

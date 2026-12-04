@@ -273,6 +273,22 @@ class FpCookieCaptureInterceptor : Interceptor {
  *
  *  Заголовок "X-Fp-No-Session: 1" — отправить запрос без PHPSESSID (новая сессия).
  */
+/**
+ * Для всех запросов к funpay.com: заголовок FunPay-Client с версией приложения (так FunPay
+ * сможет написать нам при проблемах с конкретной версией) и одинаковый User-Agent везде.
+ */
+object FpClientHeaders : Interceptor {
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val req = chain.request()
+        val host = req.url.host
+        if (host != "funpay.com" && !host.endsWith(".funpay.com")) return chain.proceed(req)
+        return chain.proceed(req.newBuilder()
+            .header("FunPay-Client", "FunPayToolsAndroid/$APP_VERSION")
+            .header("User-Agent", FpSession.UA)
+            .build())
+    }
+}
+
 class FpSessionInterceptor : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         val original = chain.request()

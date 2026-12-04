@@ -136,7 +136,7 @@ fun SettingsScreen(
                             )
 
                             ModernSettingsItem(
-                                title = if (LicenseManager.isProActive()) "💎 PRO активен" else "🔑 Лицензия и тарифы",
+                                title = if (LicenseManager.isProActive()) "💎 УСПЕХ ЭВОЛЮЦИИ" else "🔑 Лицензия и тарифы",
                                 description = if (LicenseManager.isProActive()) "Управление подпиской" else "Получить доступ к PRO функциям",
                                 icon = Icons.Default.Stars,
                                 iconColor = Color(0xFFFFD700),

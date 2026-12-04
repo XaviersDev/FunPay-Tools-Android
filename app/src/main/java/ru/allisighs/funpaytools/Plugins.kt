@@ -756,7 +756,7 @@ class FPTJsBridge(private val context: Context, private val repository: FunPayRe
 
     @JavascriptInterface fun getProfile() = ioBlocking { gson.toJson(repository.getSelfProfileUpdated()) }
     @JavascriptInterface fun getRmtHub(username: String) = ioBlocking { gson.toJson(fetchRMTHubStats(username).first) }
-    @JavascriptInterface fun getSales() = ioBlocking { gson.toJson(repository.fetchSalesPage(null).first) }
+    @JavascriptInterface fun getSales() = ioBlocking { gson.toJson((repository.fetchSalesPage(null)?.first ?: emptyList<FunPayRepository.SaleItem>())) }
     @JavascriptInterface fun getOrdersWith(username: String, isSales: Boolean) = ioBlocking { gson.toJson(repository.getOrdersWithBuyer(username, isSales)) }
 
     @JavascriptInterface fun getAutoDeliverySettings(): String = try { gson.toJson(AutoDeliveryManager.getSettings(context)) } catch (_: Exception) { "{}" }
