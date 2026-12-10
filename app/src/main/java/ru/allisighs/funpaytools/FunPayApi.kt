@@ -42,6 +42,23 @@ interface FunPayApi {
         @Header("User-Agent") userAgent: String
     ): Response<ResponseBody>
 
+    /** Официальный API: аккаунт текущего golden_key (user_id, csrf, баланс, рейтинг, бан). */
+    @GET("api/account/get")
+    suspend fun getAccountApi(
+        @Header("Cookie") cookie: String,
+        @Header("User-Agent") userAgent: String,
+        @Header("Accept") accept: String = "application/json"
+    ): Response<ResponseBody>
+
+    /** Официальный API: каталог игр и разделов. */
+    @GET("api/catalog/get")
+    suspend fun getCatalogApi(
+        @Header("Cookie") cookie: String,
+        @Header("User-Agent") userAgent: String,
+        @Header("Accept-Language") lang: String = "ru",
+        @Header("Accept") accept: String = "application/json"
+    ): Response<ResponseBody>
+
     @GET("users/{id}/")
     suspend fun getUserProfile(
         @Path("id") userId: String,

@@ -97,6 +97,13 @@ object WidgetManager {
         return SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(ts))
     }
 
+    /** Установлен ли хоть один виджет FP Tools на рабочем столе. */
+    fun hasWidgets(context: Context): Boolean {
+        val m = AppWidgetManager.getInstance(context)
+        return m.getAppWidgetIds(ComponentName(context, BalanceWidget::class.java)).isNotEmpty() ||
+            m.getAppWidgetIds(ComponentName(context, ProfileWidget::class.java)).isNotEmpty()
+    }
+
     fun updateAllWidgets(context: Context) {
         val appWidgetManager = AppWidgetManager.getInstance(context)
 
@@ -455,8 +462,9 @@ abstract class FunPayBaseWidget : AppWidgetProvider() {
             }
 
             
-            // при полном выключении виджет показывает последние сохранённые данные и в сеть не ходит
-            val freshProfile = if (AppPower.isOff(context)) null else try {
+            // Виджет показывает то, что сохранил фоновый сервис, и сам в сеть ходит, только если
+            // сохранённых данных ещё нет совсем
+            val freshProfile = if (AppPower.isOff(context) || cached != null) null else try {
                 repository.getSelfProfile()
             } catch (e: Exception) {
                 null

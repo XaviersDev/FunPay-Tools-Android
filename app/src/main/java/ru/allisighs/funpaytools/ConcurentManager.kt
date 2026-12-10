@@ -281,12 +281,30 @@ object ConcurentManager {
      * Главный шаг движка. Вызывается из FunPayService.startWorkLoop() на каждой итерации.
      * Сам решит, пора ли слать, и отправит через repository.sendMessage.
      */
+    /**
+     * Будет ли публикация: включено, есть доступ, есть что публиковать, и либо срок ещё не пришёл,
+     * либо публиковать можно прямо сейчас (не тихие часы, не лимит, не режим занятости).
+     */
+    fun canPost(context: Context, s: ConcurentSettings): Boolean {
+        if (!s.enabled) return false
+        LicenseManager.ensureInit(context)
+        if (!LicenseManager.hasAccess(PremiumFeature.CONCURENT)) return false
+        if (pickNext(s) == null) return false
+        return s.nextPostAt > System.currentTimeMillis() || shouldPostNow(context, s)
+    }
+
     suspend fun tick(context: Context, repository: FunPayRepository) {
         val s = getSettings(context)
         if (!s.enabled) return
         // PRO или открыто рекламой; когда 5 минут после рекламы прошли, публикации останавливаются
         LicenseManager.ensureInit(context)
-        if (!LicenseManager.hasAccess(PremiumFeature.CONCURENT)) return
+        if (!LicenseManager.hasAccess(PremiumFeature.CONCURENT)) {
+            // доступ кончился: выключаем, чтобы переключатель и настройка совпадали и цикл не опрашивал зря
+            saveSettings(context, s.copy(enabled = false))
+            LogManager.addLog("🎯 Concurent выключен: закончился доступ")
+            return
+        }
+        if (repository.isAccountPaused()) return
         if (!shouldPostNow(context, s)) return
 
         val pick = pickNext(s) ?: run {

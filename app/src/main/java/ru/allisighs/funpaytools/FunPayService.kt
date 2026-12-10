@@ -201,9 +201,20 @@ class FunPayService : Service() {
                 continue
             }
             val account = repository.getActiveAccount()
+            // бан или нерабочий golden_key: ни одна функция не ходит на сайт, пока не кончится пауза
+            if (account != null && repository.isAccountPaused()) {
+                delay(60_000)
+                continue
+            }
             if (account != null) {
                 try {
                     val chats = repository.getChats()
+                    // события заказов из ленты (runner сообщил о новых): те же служебные сообщения,
+                    // что видны в списке чатов, но не пропадают, если покупатель сразу написал ещё
+                    var eventChats: List<ChatItem> = emptyList()
+                    if (!EmployeeMode.isOn(this@FunPayService)) {
+                        repository.processOrderEvents { events -> eventChats = eventChats + repository.orderEventChats(events, chats) }
+                    }
                     chats.forEach { chat ->
                         val msgHash = chat.lastMessage.hashCode()
                         if (lastMessageHashes[chat.id] != msgHash) {
@@ -257,12 +268,21 @@ class FunPayService : Service() {
                         }
 
                         if (busySettings.enabled) {
+                            if (eventChats.isNotEmpty()) repository.checkBusyModeReplies(eventChats, busySettings)
                             repository.checkBusyModeReplies(chats, busySettings)
                             if (busySettings.keepRaise) repository.raiseAllLots()
                             if (busySettings.keepAutoResponse) repository.checkAutoResponse(chats)
                             if (busySettings.keepGreeting) repository.checkGreetings(chats)
                         } else {
                             resolveNewUnreadChats(chats, repository)
+                            // заказы из ленты: автовыдача, подтверждения и напоминания (повторы отсекаются по номеру заказа)
+                            for (c in eventChats) {
+                                AutoDeliveryManager.checkAutoDelivery(c, repository, this@FunPayService)
+                            }
+                            if (eventChats.isNotEmpty()) {
+                                repository.checkOrderConfirmations(eventChats)
+                                repository.checkOrderReminders(eventChats)
+                            }
                             val unreadChatsForDelivery = chats.filter { it.isUnread }
                             for (c in unreadChatsForDelivery) {
                                 AutoDeliveryManager.checkAutoDelivery(c, repository, this@FunPayService)
@@ -296,7 +316,13 @@ class FunPayService : Service() {
 
 
                     if (account.isActive) {
-                        if (System.currentTimeMillis() - lastWidgetUpdate > 15 * 60 * 1000L) {
+                        // данные для виджета и динамической аватарки: только если они реально нужны
+                        val needProfile = try {
+                            WidgetManager.hasWidgets(this@FunPayService) ||
+                                getSharedPreferences("dynamic_avatar_prefs", Context.MODE_PRIVATE).getString("settings", null)
+                                    ?.contains("\"enabled\":true") == true
+                        } catch (_: Exception) { false }
+                        if (needProfile && !repository.isAccountPaused() && System.currentTimeMillis() - lastWidgetUpdate > 15 * 60 * 1000L) {
                             try {
                                 val profile = repository.getSelfProfile()
                                 if (profile != null) {
@@ -332,10 +358,11 @@ class FunPayService : Service() {
             val hour = calendar.get(java.util.Calendar.HOUR_OF_DAY)
             val isNight = hour in 2..6
 
+            // Паузу цикла сокращаем, только если демпинг или публикация действительно выполнятся
             val dumperMinIntervalSec: Int = try {
-                val dumper = repository.getDumperSettings()
-                if (dumper.enabled && dumper.lots.isNotEmpty()) {
-                    dumper.lots.filter { it.enabled }
+                val dumper = XDDumperEngine.getSettings(this@FunPayService)
+                if (dumper.enabled && LicenseManager.isProActive() && !repository.isAccountPaused()) {
+                    dumper.lots.filter { it.enabled && it.lotId.isNotBlank() && it.categoryId.isNotBlank() }
                         .minOfOrNull { it.updateInterval.coerceAtLeast(1) }
                         ?: Int.MAX_VALUE
                 } else Int.MAX_VALUE
@@ -343,7 +370,7 @@ class FunPayService : Service() {
 
             val concurentMinSec: Int = try {
                 val cs = ConcurentManager.getSettings(this@FunPayService)
-                if (cs.enabled) {
+                if (ConcurentManager.canPost(this@FunPayService, cs)) {
                     val leftMs = cs.nextPostAt - System.currentTimeMillis()
                     if (leftMs <= 0) 1
                     else (leftMs / 1000).toInt().coerceAtLeast(1)

@@ -195,6 +195,12 @@ object AutoDeliveryManager {
                 }
             }
             return true
+        } else if (repo.lastSendMaybeSent) {
+            // Сообщение могло дойти (5xx, тайм-аут), а проверить по чату не удалось. Товар в остаток
+            // не возвращаем и заказ повторно не выдаём: иначе один ключ мог бы уйти двум покупателям.
+            LogManager.addLog("⚠️ Автовыдача #$orderId: не удалось узнать, дошло ли сообщение. Проверьте чат вручную, товар в остаток не возвращён")
+            processedPrefs.edit().putBoolean(orderId, true).apply()
+            return false
         } else {
             LogManager.addLog("❌ Автовыдача: Ошибка отправки сообщения в чат для заказа #$orderId")
 

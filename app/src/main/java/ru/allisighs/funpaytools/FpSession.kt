@@ -373,8 +373,8 @@ object FpSession {
 
     fun buildSealRefreshRequest(base: Request, gk: String): Request {
         val uid = knownUserIds[FpCookieStore.keyFor(gk)] ?: "0"
-        val tag = (1..8).map { "0123456789abcdef".random() }.joinToString("")
-        val objects = "[{\"type\":\"chat_counter\",\"id\":\"$uid\",\"tag\":\"$tag\",\"data\":false}]"
+        // тег пустой: заглушки вроде случайных или "00000000" документация FunPay запрещает
+        val objects = "[{\"type\":\"chat_counter\",\"id\":\"$uid\",\"tag\":\"\",\"data\":false}]"
         val body = FormBody.Builder()
             .add("objects", objects)
             .add("request", "false")
@@ -384,7 +384,9 @@ object FpSession {
             .url("https://funpay.com/runner/")
             .post(body)
             .header("Cookie", cookie)
-            .header("User-Agent", base.header("User-Agent") ?: UA)
+            // запрос собирается внутри перехватчика и мимо FpClientHeaders, поэтому заголовки ставим сами
+            .header("User-Agent", UA)
+            .header("FunPay-Client", "FunPayToolsAndroid/$APP_VERSION")
             .header("X-Requested-With", "XMLHttpRequest")
             .header("Accept", "application/json, text/javascript, */*; q=0.01")
             .header("Origin", "https://funpay.com")

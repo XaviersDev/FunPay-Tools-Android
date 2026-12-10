@@ -83,7 +83,7 @@ import java.util.regex.Pattern
 import kotlin.apply
 import kotlin.compareTo
 
-const val APP_VERSION = "1.4.5"
+const val APP_VERSION = "1.4.6"
 
 /** Заказы, по которым только что ушёл бонус за отзыв (общая на все экземпляры репозитория). */
 private val recentBonusOrders = HashMap<String, Long>()
@@ -133,7 +133,9 @@ data class AiVarPermissions(
     val allowReviewStars: Boolean = true   
 )
 
-data class ChatItem(val id: String, val username: String, val lastMessage: String, val isUnread: Boolean, val avatarUrl: String, val date: String, val activeLot: String? = null)
+data class ChatItem(val id: String, val username: String, val lastMessage: String, val isUnread: Boolean, val avatarUrl: String, val date: String, val activeLot: String? = null,
+                    /** id последнего сообщения чата (data-node-msg) и имя чата для runner (data-name, например users-1-2) */
+                    val nodeMsg: Long? = null, val nodeName: String? = null)
 
 data class MessageItem(
     val id: String,
@@ -311,6 +313,23 @@ class FunPayRepository(private val context: Context, val targetAccountId: String
     val prefs = context.getSharedPreferences("funpay_prefs", Context.MODE_PRIVATE)
     val banInfo = MutableStateFlow<BanInfo?>(null)
     private val recentCommandKeys = mutableMapOf<String, Long>()
+
+    // На какое сообщение в чате уже ответили командой и какой data-node-msg уже смотрели.
+    // Хранится между перезапусками, чтобы автоответ не уходил повторно.
+    private val cmdPrefs by lazy { context.getSharedPreferences("fpt_cmd_replied", Context.MODE_PRIVATE) }
+    private fun isCommandReplied(chatId: String, messageId: String): Boolean {
+        val done = cmdPrefs.getString("r_$chatId", null) ?: return false
+        val a = messageId.toLongOrNull(); val b = done.toLongOrNull()
+        return if (a != null && b != null) a <= b else done == messageId
+    }
+    private fun markCommandReplied(chatId: String, messageId: String) {
+        cmdPrefs.edit().putString("r_$chatId", messageId).apply()
+    }
+    private fun commandSeenNodeMsg(chatId: String): Long? =
+        cmdPrefs.getLong("n_$chatId", -1L).takeIf { it >= 0 }
+    private fun setCommandSeenNodeMsg(chatId: String, nodeMsg: Long) {
+        cmdPrefs.edit().putLong("n_$chatId", nodeMsg).apply()
+    }
     private var lastCommandKeyCleanup = 0L
     private val gson = Gson()
     private val userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/109.0.0.0 Safari/537.36"
@@ -328,23 +347,62 @@ class FunPayRepository(private val context: Context, val targetAccountId: String
         }
     private val nodeToGameMap = mutableMapOf<Int, Int>()
     private var lastCsrfFetchTime = 0L
-    private var cachedCsrf: Pair<String, String>? = null
-    // csrf и user_id держим полчаса: раньше главная скачивалась каждые 30 секунд. При ошибке
-    // отправки или раннера кэш сбрасывается раньше (cachedCsrf = null).
-    private val CSRF_CACHE_DURATION = 30 * 60_000L
-    // runner: тег и последний список чатов (см. getChats)
-    @Volatile private var chatsTag = ""
-    @Volatile private var chatsHtml: String? = null
-    @Volatile private var chatsUserId = ""
-    @Volatile private var chatsFullAt = 0L
+    // csrf и user_id берём из GET /api/account/get и держим, пока FunPay не отклонит запрос
+    // или не сменится golden_key. Кэш общий для всех экземпляров репозитория (сервис, экран, виджет).
+    private var cachedCsrf: Pair<String, String>?
+        get() = if (sharedCsrfKey.isNotEmpty() && sharedCsrfKey == FpCookieStore.keyFor(getGoldenKey())) sharedCsrf else null
+        set(v) { sharedCsrf = v; sharedCsrfKey = if (v == null) "" else FpCookieStore.keyFor(getGoldenKey()) }
+    // runner: тег и последний список чатов (см. getChats) лежат в companion object,
+    // чтобы фоновый сервис и экран пользовались одним опросом
+    private fun runnerFailed(why: String) {
+        runnerFailCount = minOf(runnerFailCount + 1, 7)
+        runnerFailUntil = System.currentTimeMillis() + backoffMs(runnerFailCount)
+        LogManager.addLogDebug("⚠️ Runner: $why, пауза ${(runnerFailUntil - System.currentTimeMillis()) / 1000} с")
+    }
     // бан или нерабочий golden_key: не долбим FunPay, перепроверяем раз в 20 минут или после смены ключа
-    @Volatile private var authPausedUntil = 0L
-    @Volatile private var authPausedKey = ""
-    @Volatile private var authLostCount = 0
+    private var authPausedUntil: Long get() = sharedPausedUntil; set(v) { sharedPausedUntil = v }
+    private var authPausedKey: String get() = sharedPausedKey; set(v) { sharedPausedKey = v }
+    private var authLostCount: Int get() = sharedLostCount; set(v) { sharedLostCount = v }
     internal val knownUnreadChats = mutableSetOf<String>()
 
     companion object {
         val lastOutgoingMessages = mutableMapOf<String, String>()
+
+        // общие для всех экземпляров: авторизация, пауза при бане, пауза после сбоев
+        @Volatile private var chatsTag = ""
+        @Volatile private var chatsHtml: String? = null
+        @Volatile private var chatsUserId = ""
+        @Volatile private var chatsFullAt = 0L
+        @Volatile private var chatsFetchedAt = 0L
+        @Volatile private var lastChatList: List<ChatItem> = emptyList()
+        // лента событий: тег events из последнего полностью обработанного чтения, тег, который
+        // ждёт чтения ленты, и признак, что runner отдал data: false
+        @Volatile private var eventsTag = ""
+        @Volatile private var eventsPending: String? = null
+        @Volatile private var eventsDead = false
+        @Volatile private var eventsUserId = ""
+        @Volatile private var eventsFails = 0
+        @Volatile private var eventsRetryAt = 0L
+        @Volatile private var runnerFailCount = 0
+        @Volatile private var runnerFailUntil = 0L
+        private val chatsMutex = kotlinx.coroutines.sync.Mutex()
+        @Volatile private var sharedCsrf: Pair<String, String>? = null
+        @Volatile private var sharedCsrfKey = ""
+        @Volatile private var sharedPausedUntil = 0L
+        @Volatile private var sharedPausedKey = ""
+        @Volatile private var sharedLostCount = 0
+        @Volatile private var apiFailCount = 0
+        @Volatile private var apiFailUntil = 0L
+        /** Последний ответ GET /api/account/get (баланс, рейтинг, отзывы, аватар) и когда получен. */
+        @Volatile var lastAccountJson: JSONObject? = null
+        @Volatile var lastAccountAt = 0L
+        private val authMutex = kotlinx.coroutines.sync.Mutex()
+
+        /** Растущая пауза после сбоя: от 5 с с удвоением до 5 минут, со случайным разбросом. */
+        fun backoffMs(fails: Int): Long {
+            val base = minOf(5_000L shl (minOf(fails, 7) - 1).coerceAtLeast(0), 5 * 60_000L)
+            return base + (Math.random() * base * 0.25).toLong()
+        }
 
         private const val PREFS_NAME = "funpay_prefs"
         private const val KEY_ACCOUNTS_DATA = "accounts_data"
@@ -623,6 +681,7 @@ class FunPayRepository(private val context: Context, val targetAccountId: String
         )
         cachedCsrf = null
         lastCsrfFetchTime = 0L
+        resetSalesCache()
         // Сессия теперь своя у каждого golden_key в FpCookieStore — ничего не перетираем.
         val acc = getActiveAccount()
         if (acc != null && acc.phpSessionId.isNotBlank() && FpCookieStore.get(acc.goldenKey, "PHPSESSID") == null) {
@@ -714,69 +773,19 @@ class FunPayRepository(private val context: Context, val targetAccountId: String
         val account = data.accounts.find { it.id == accountId } ?: return
 
         try {
-            val cookie = FpCookieStore.buildCookieHeader(account.goldenKey)
-
-
-            var mainResponse = api.getMainPage(cookie, userAgent)
-            var html = mainResponse.body()?.string() ?: return
-            if (!isAuthorizedHtml(html)) {
-                // Гостевая сессия — пробуем новую по golden_key (без PHPSESSID), как Cardinal
-                FpCookieStore.remove(account.goldenKey, "PHPSESSID")
-                mainResponse = api.getMainPage(FpCookieStore.buildCookieHeader(account.goldenKey, includeSession = false), userAgent)
-                html = mainResponse.body()?.string() ?: return
-            }
-
-            val doc = Jsoup.parse(html)
-            val appDataStr = doc.select("body").attr("data-app-data")
-
-            var userId = ""
-
-            if (appDataStr.isNotEmpty()) {
-                try {
-                    val json = JSONObject(appDataStr)
-                    userId = json.optString("userId")
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                }
-            }
-
-            if (userId.isEmpty() || userId == "0" || doc.selectFirst(".user-link-name") == null) {
-                // FunPay вернул гостевую страницу — НЕ затираем ник на "Unknown"
-                LogManager.addLog("⚠️ Профиль ${account.username.ifBlank { account.id.take(6) }}: FunPay не авторизовал сессию")
+            // ник, id и аватар этого аккаунта из GET /api/account/get (без загрузки главной и профиля)
+            val resp = api.getAccountApi(FpCookieStore.buildCookieHeader(account.goldenKey), userAgent)
+            val body = resp.body()?.string() ?: return
+            val acc = runCatching { JSONObject(body) }.getOrNull()?.takeIf { it.optString("status") == "SUCCESS" }?.optJSONObject("data")
+            if (!resp.isSuccessful || acc == null) {
+                LogManager.addLog("⚠️ Профиль ${account.username.ifBlank { account.id.take(6) }}: FunPay не принял вход (HTTP ${resp.code()})")
                 return
             }
+            val userId = acc.optLong("user_id", 0L).takeIf { it > 0 }?.toString() ?: return
             FpSession.knownUserIds[FpCookieStore.keyFor(account.goldenKey)] = userId
-
-
-            val profileResponse = api.getUserProfile(userId, FpCookieStore.buildCookieHeader(account.goldenKey), userAgent)
-            val profileHtml = profileResponse.body()?.string() ?: ""
-            val profileDoc = Jsoup.parse(profileHtml)
-
-
-            val username = doc.selectFirst(".user-link-name")?.text()?.trim()?.takeIf { it.isNotEmpty() }
-                ?: profileDoc.select(".user-link-dropdown .user-link-name").first()?.text()?.trim()
-                ?: profileDoc.select("div.media-user-name").first()?.text()
-                    ?.replace("Online", "", ignoreCase = true)
-                    ?.replace("Онлайн", "", ignoreCase = true)
-                    ?.trim()
-                ?: account.username.ifBlank { "Unknown" }
-
-
-            var avatarUrl = "https://funpay.com/img/layout/avatar.png"
-            val avatarStyle = profileDoc.select(".avatar-photo, .profile-photo").attr("style")
-
-            if (avatarStyle.contains("url(")) {
-                avatarUrl = avatarStyle
-                    .substringAfter("url(")
-                    .substringBefore(")")
-                    .replace("\"", "")
-                    .replace("'", "")
-
-                if (avatarUrl.startsWith("/")) {
-                    avatarUrl = "https://funpay.com$avatarUrl"
-                }
-            }
-
+            val username = acc.optString("username").trim().ifBlank { account.username.ifBlank { "Unknown" } }
+            val avatarUrl = acc.optJSONObject("avatar")?.let { it.optString("large_url").ifBlank { it.optString("small_url") } }
+                ?.takeIf { it.isNotBlank() } ?: "https://funpay.com/img/layout/avatar.png"
 
             val updatedAccounts = data.accounts.map {
                 if (it.id == accountId) {
@@ -1501,30 +1510,50 @@ ${if (reviewTextLine.isNotEmpty()) "$reviewTextLine\n" else ""}
         try { FpCookieStore.handleSetCookie(getGoldenKey(), response.headers.values("Set-Cookie")) } catch (_: Exception) {}
     }
 
-    private suspend fun updateGameData() {
+    /**
+     * Какой игре принадлежит раздел: каталог из GET /api/catalog/get (только разделы lot), раз в сутки.
+     * У каждого варианта игры (регион, сервер, платформа) свой game_id. Если раздела в каталоге
+     * нет, обновляем сразу, но не чаще раза в час.
+     */
+    private suspend fun updateGameData(force: Boolean = false) {
+        val p = context.getSharedPreferences("fpt_catalog", Context.MODE_PRIVATE)
+        val now = System.currentTimeMillis()
+        val at = p.getLong("at", 0L)
+        if (nodeToGameMap.isEmpty() && now - at < 24 * 3600_000L) {
+            runCatching {
+                val o = JSONObject(p.getString("map", "{}") ?: "{}")
+                o.keys().forEach { k -> k.toIntOrNull()?.let { nodeToGameMap[it] = o.optInt(k) } }
+            }
+        }
+        if (nodeToGameMap.isNotEmpty() && now - at < 24 * 3600_000L && !force) return
+        if (force && now - p.getLong("tried_at", 0L) < 3600_000L) return
+        p.edit().putLong("tried_at", now).apply()
         try {
-            val response = api.getMainPage(getCookieString(), userAgent)
-            updateSession(response)
-            val html = readBodySilent(response)
-            if (isCloudflare(html)) return
-            val doc = Jsoup.parse(html)
-            val gameItems = doc.select(".promo-game-item")
-            for (item in gameItems) {
-                val gameId = item.selectFirst(".game-title")?.attr("data-id")?.toIntOrNull() ?: continue
-                val links = item.select("ul.list-inline li a")
-                for (link in links) {
-                    val href = link.attr("href")
-                    if (href.contains("/lots/") || href.contains("/chips/")) {
-                        href.split("/").filter { it.isNotEmpty() }.lastOrNull()?.toIntOrNull()?.let { nodeToGameMap[it] = gameId }
-                    }
+            val resp = withContext(Dispatchers.IO) { api.getCatalogApi(getCookieString(), userAgent) }
+            updateSession(resp)
+            val body = readBodySilent(resp)
+            if (!resp.isSuccessful) { LogManager.addLogDebug("⚠️ Каталог игр: HTTP ${resp.code()}"); return }
+            val games = JSONObject(body).optJSONObject("data")?.optJSONArray("games") ?: return
+            val map = mutableMapOf<Int, Int>()
+            for (i in 0 until games.length()) {
+                val g = games.optJSONObject(i) ?: continue
+                val gid = g.optInt("game_id", 0).takeIf { it > 0 } ?: continue
+                val secs = g.optJSONArray("sections") ?: continue
+                for (j in 0 until secs.length()) {
+                    val sec = secs.optJSONObject(j) ?: continue
+                    if (sec.optString("type_id") == "lot") sec.optInt("local_id", 0).takeIf { it > 0 }?.let { map[it] = gid }
                 }
             }
-            LogManager.addLog("✅ База игр: ${nodeToGameMap.size} шт.")
+            if (map.size > 50) {
+                nodeToGameMap.clear(); nodeToGameMap.putAll(map)
+                val o = JSONObject(); map.forEach { (k, v) -> o.put(k.toString(), v) }
+                p.edit().putString("map", o.toString()).putLong("at", now).apply()
+                LogManager.addLogDebug("✅ Каталог игр: ${map.size} разделов")
+            }
         } catch (e: Exception) {
-            LogManager.addLog("Ошибка синхронизации игр: ${e.message}")
+            LogManager.addLogDebug("⚠️ Каталог игр: ${e.message}")
         }
     }
-
 
     /** Принудительная перепроверка сессии (кнопка "Проверить ещё раз"). */
     suspend fun forceRecheckSession(): Boolean {
@@ -1588,132 +1617,145 @@ ${if (reviewTextLine.isNotEmpty()) "$reviewTextLine\n" else ""}
         }
     }
 
-    suspend fun getCsrfAndId(): Pair<String, String>? {
-        val currentTime = System.currentTimeMillis()
-        if (cachedCsrf != null && currentTime - lastCsrfFetchTime < CSRF_CACHE_DURATION) {
-            return cachedCsrf
-        }
-
+    /** Ответ GET /api/account/get: из памяти, если ему меньше минуты, иначе свежий запрос. */
+    suspend fun freshAccountJson(): JSONObject? {
+        lastAccountJson?.let { if (System.currentTimeMillis() - lastAccountAt < 60_000L) return it }
         val key = getGoldenKey() ?: return null
         val keyHash = FpCookieStore.keyFor(key)
-        if (authPausedKey == keyHash && currentTime < authPausedUntil) return null
-
-        // Как Cardinal: раз в ~50 минут берём новую сессию по golden_key (без PHPSESSID),
-        // чтобы протухшая/гостевая сессия не "залипала".
-        val lastFresh = FpSession.lastFreshSessionAt[keyHash] ?: 0L
-        var useFreshSession = FpCookieStore.get(key, "PHPSESSID") == null ||
-                currentTime - lastFresh > FpSession.FRESH_SESSION_INTERVAL
-
-        repeat(3) { attempt ->
-            try {
-                val (_, html) = fetchMainPage(useFreshSession)
-                if (useFreshSession) FpSession.lastFreshSessionAt[keyHash] = System.currentTimeMillis()
-
-                if (html.contains("account-blocked-box")) {
-                    val doc = Jsoup.parse(html)
-                    val reason = doc.select(".account-blocked-box p").joinToString("\n\n") { it.text() }
-                    banInfo.value = BanInfo(reason.ifBlank { "Аккаунт заблокирован администрацией FunPay." })
-                    LogManager.addLog("⛔ Аккаунт заблокирован! Фоновые запросы остановлены, проверю снова через 20 минут.")
-                    authPausedKey = keyHash; authPausedUntil = System.currentTimeMillis() + 20 * 60_000L
-                    return null
-                } else {
-                    banInfo.value = null
-                }
-
-                if (isCloudflare(html)) {
-                    LogManager.addLogDebug("⛔ CF BLOCK (Auth) - попытка ${attempt + 1}")
-                    if (attempt < 2) {
-                        delay(2000L * (attempt + 1))
-                        return@repeat
-                    }
-                    return null
-                }
-
-                val doc = Jsoup.parse(html)
-                val appDataStr = doc.select("body").attr("data-app-data")
-
-                if (appDataStr.isEmpty()) {
-                    LogManager.addLogDebug("❌ Ошибка Auth: нет data-app-data - попытка ${attempt + 1}")
-                    if (attempt < 2) {
-                        delay(2000L * (attempt + 1))
-                        return@repeat
-                    }
-                    return null
-                }
-
-                val json = JSONObject(appDataStr)
-                val csrf = json.optString("csrf-token")
-                val userId = json.optString("userId")
-
-                // Гостевая страница: userId = 0 → раньше приложение шло дальше и показывало "Unknown".
-                if (userId.isEmpty() || userId == "0" || doc.selectFirst(".user-link-name") == null) {
-                    if (!useFreshSession) {
-                        LogManager.addLog("🔄 FunPay отдал гостевую страницу — создаю новую сессию по golden_key")
-                        FpCookieStore.remove(key, "PHPSESSID")
-                        useFreshSession = true
-                        return@repeat
-                    }
-                    if (attempt < 2) {
-                        delay(1500L * (attempt + 1))
-                        return@repeat
-                    }
-                    FpSession.markLost(context, key, getActiveAccount())
-                    // разовая гостевая страница бывает и при сбое FunPay: первый раз ждём 2 минуты,
-                    // долгая пауза на 20 минут только если повторилось
-                    authLostCount++
-                    authPausedKey = keyHash
-                    authPausedUntil = System.currentTimeMillis() + if (authLostCount >= 2) 20 * 60_000L else 2 * 60_000L
-                    return null
-                }
-
-                FpSession.markAuthorized(key)
-                authLostCount = 0
-                FpSession.knownUserIds[keyHash] = userId
-
-                val result = Pair(csrf, userId)
-                cachedCsrf = result
-                lastCsrfFetchTime = System.currentTimeMillis()
-
-                prefs.edit().putString("cached_user_id", userId).apply()
-
-                // Подхватываем реальный ник, если в аккаунте "Unknown"/пусто
-                try {
-                    val nick = doc.selectFirst(".user-link-name")?.text()?.trim().orEmpty()
-                    val acc = getActiveAccount()
-                    if (acc != null && nick.isNotEmpty() && (acc.username != nick || acc.userId != userId)) {
-                        val data = getAccountsData()
-                        saveAccountsData(data.copy(accounts = data.accounts.map {
-                            if (it.id == acc.id) it.copy(username = nick, userId = userId) else it
-                        }))
-                    }
-                } catch (_: Exception) {}
-
-                ensureGoldenSeal(userId)
-
-                return result
-
-            } catch (e: java.net.SocketTimeoutException) {
-
-                LogManager.addLogDebug("⏱️ Timeout на попытке ${attempt + 1}")
-                if (attempt < 2) {
-                    delay(3000L * (attempt + 1))
-                }
-            } catch (e: Exception) {
-
-                val isNetworkError = e is java.net.UnknownHostException || e is java.net.ConnectException
-                if (isNetworkError) {
-                    if (attempt == 0) LogManager.addLogDebug("📶 Ожидание сети (ошибка DNS)...")
-                } else {
-                    LogManager.addLogDebug("❌ Ошибка сети: ${e.message}")
-                }
-
-                if (attempt < 2) {
-                    delay(2000L * (attempt + 1))
-                }
-            }
+        if (isAccountPaused() || System.currentTimeMillis() < apiFailUntil) return lastAccountJson
+        authMutex.withLock {
+            lastAccountJson?.let { if (System.currentTimeMillis() - lastAccountAt < 60_000L) return it }
+            loadAccountApi(key, keyHash)
         }
+        return lastAccountJson
+    }
 
-        return null
+    @Volatile private var countersTag = ""
+    @Volatile private var countersData: Pair<Int, Int>? = null
+    /** Активные продажи и покупки из объекта orders_counters в runner (с сохранённым тегом). */
+    suspend fun ordersCounters(): Pair<Int, Int>? = withContext(Dispatchers.IO) {
+        try {
+            val (csrf, userId) = getCsrfAndId() ?: return@withContext countersData
+            val tag = if (countersData == null) "" else countersTag
+            val resp = api.runnerGet(cookie = getCookieString(), userAgent = userAgent,
+                objects = "[{\"type\":\"orders_counters\",\"id\":\"$userId\",\"tag\":\"$tag\",\"data\":false}]",
+                request = "false", csrfToken = csrf)
+            updateSession(resp)
+            if (!resp.isSuccessful) return@withContext countersData
+            val arr = JSONObject(readBodySilent(resp)).optJSONArray("objects") ?: return@withContext countersData
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                if (o.optString("type") != "orders_counters") continue
+                val d = o.opt("data")
+                if (d is JSONObject) {
+                    countersData = d.optInt("seller", 0) to d.optInt("buyer", 0)
+                    countersTag = o.optString("tag")
+                } else { countersTag = ""; cachedCsrf = null }
+            }
+            countersData
+        } catch (_: Exception) { countersData }
+    }
+
+    /** Аккаунт сейчас на паузе (бан или нерабочий golden_key): любые запросы к FunPay не шлём. */
+    fun isAccountPaused(): Boolean {
+        val key = FpCookieStore.keyFor(getGoldenKey() ?: return false)
+        return authPausedKey == key && System.currentTimeMillis() < authPausedUntil
+    }
+
+    /**
+     * user_id и csrf из GET /api/account/get. Главную страницу больше не загружаем.
+     * Держим, пока FunPay не отклонит запрос или не сменится golden_key; после сбоя - растущая пауза.
+     */
+    suspend fun getCsrfAndId(): Pair<String, String>? {
+        cachedCsrf?.let { return it }
+        val key = getGoldenKey() ?: return null
+        val keyHash = FpCookieStore.keyFor(key)
+        if (authPausedKey == keyHash && System.currentTimeMillis() < authPausedUntil) return null
+        if (System.currentTimeMillis() < apiFailUntil) return null
+        return authMutex.withLock {
+            cachedCsrf?.let { return@withLock it }
+            loadAccountApi(key, keyHash)
+        }
+    }
+
+    private suspend fun loadAccountApi(key: String, keyHash: String): Pair<String, String>? {
+        val fail = { why: String ->
+            apiFailCount = minOf(apiFailCount + 1, 7)
+            apiFailUntil = System.currentTimeMillis() + backoffMs(apiFailCount)
+            LogManager.addLogDebug("⚠️ account/get: $why, повтор через ${(apiFailUntil - System.currentTimeMillis()) / 1000} с")
+            null
+        }
+        try {
+            val resp = withContext(Dispatchers.IO) { api.getAccountApi(getCookieString(), userAgent) }
+            updateSession(resp)
+            val finalPath = resp.raw().request.url.encodedPath
+            val body = readBodySilent(resp)
+            if (finalPath.contains("/account/blocked")) {
+                setBanned(keyHash, null)
+                return null
+            }
+            if (resp.code() == 401 || resp.code() == 403) {
+                // разовый отказ бывает и при сбое FunPay: первый раз пауза 2 минуты, потом 20
+                FpSession.markLost(context, key, getActiveAccount())
+                authLostCount++
+                authPausedKey = keyHash
+                authPausedUntil = System.currentTimeMillis() + if (authLostCount >= 2) 20 * 60_000L else 2 * 60_000L
+                LogManager.addLog("⛔ FunPay не принимает вход (HTTP ${resp.code()}). Фоновые запросы на паузе")
+                return null
+            }
+            if (!resp.isSuccessful) return fail("HTTP ${resp.code()}")
+            val json = runCatching { JSONObject(body) }.getOrNull() ?: return fail("ответ не JSON")
+            if (json.optString("status") != "SUCCESS") return fail("status ${json.optString("status")}")
+            val data = json.optJSONObject("data") ?: return fail("нет data")
+            apiFailCount = 0; apiFailUntil = 0L
+            if (data.optBoolean("banned", false)) {
+                setBanned(keyHash, data.optJSONObject("ban"))
+                return null
+            }
+            banInfo.value = null
+            val userId = data.optLong("user_id", 0L).takeIf { it > 0 }?.toString() ?: return fail("нет user_id")
+            val csrf = data.optJSONObject("session")?.optString("csrf_token")?.takeIf { it.isNotBlank() } ?: return fail("нет csrf")
+            lastAccountJson = data
+            lastAccountAt = System.currentTimeMillis()
+            FpSession.markAuthorized(key)
+            authLostCount = 0
+            if (authPausedKey == keyHash) authPausedUntil = 0L
+            FpSession.knownUserIds[keyHash] = userId
+            val result = Pair(csrf, userId)
+            cachedCsrf = result
+            lastCsrfFetchTime = System.currentTimeMillis()
+            prefs.edit().putString("cached_user_id", userId).apply()
+            try {
+                val nick = data.optString("username").trim()
+                val acc = getActiveAccount()
+                if (acc != null && nick.isNotEmpty() && (acc.username != nick || acc.userId != userId)) {
+                    val accData = getAccountsData()
+                    saveAccountsData(accData.copy(accounts = accData.accounts.map {
+                        if (it.id == acc.id) it.copy(username = nick, userId = userId) else it
+                    }))
+                }
+            } catch (_: Exception) {}
+            ensureGoldenSeal(userId)
+            return result
+        } catch (e: Exception) {
+            return fail(e.message ?: e.javaClass.simpleName)
+        }
+    }
+
+    private fun setBanned(keyHash: String, ban: JSONObject?) {
+        val until = ban?.optString("expires_at")?.takeIf { it.isNotBlank() && it != "null" }
+        val comment = ban?.optString("comment")?.takeIf { it.isNotBlank() && it != "null" }
+        val text = buildString {
+            append("Аккаунт заблокирован администрацией FunPay.")
+            if (until != null) append(" До ").append(until.replace("T", " ").removeSuffix("Z")).append(" UTC.")
+            if (comment != null) append("\n\n").append(comment)
+        }
+        val first = banInfo.value == null
+        banInfo.value = BanInfo(text)
+        if (first) LogManager.addLog("⛔ Аккаунт заблокирован! Фоновые запросы остановлены, проверю снова через 20 минут.")
+        cachedCsrf = null
+        authPausedKey = keyHash
+        authPausedUntil = System.currentTimeMillis() + 20 * 60_000L
     }
 
     /**
@@ -2158,35 +2200,98 @@ ${if (reviewTextLine.isNotEmpty()) "$reviewTextLine\n" else ""}
      * FunPay кладёт причину отказа в response.error («Вы пока что не можете писать в этот чат»,
      * «Слишком часто» и т.п.), а верхний error при этом false. Раньше это считалось успехом.
      */
-    fun runnerSendError(body: String): String? {
-        val json = try { JSONObject(body) } catch (_: Exception) { return "FunPay ответил не JSON" }
+    fun runnerSendError(body: String, httpCode: Int = 200): String? {
+        val json = try { JSONObject(body) } catch (_: Exception) {
+            return if (httpCode >= 400) "FunPay ответил HTTP $httpCode" else "FunPay ответил не JSON"
+        }
         val respAny = json.opt("response")
         val respErr = (respAny as? JSONObject)?.optString("error")
             ?.trim()?.takeIf { it.isNotEmpty() && it != "null" && it != "false" && it != "0" }
             ?.let { if (it == "true" || it == "1") "FunPay не принял сообщение" else it }
-        val topErr = if (json.optBoolean("error", false)) json.optString("msg").ifBlank { "FunPay не принял сообщение" } else null
+        // вместо сообщения пришла ссылка: сессия недействительна
+        val respUrl = (respAny as? JSONObject)?.optString("url")?.takeIf { it.isNotBlank() && it != "null" }
+            ?.let { "FunPay просит войти заново" }
+        // "error" в корне бывает и true, и числом 1 (отказ из-за csrf приходит как HTTP 400 и "error": 1)
+        val topErrAny = json.opt("error")
+        val topErrOn = when (topErrAny) {
+            is Boolean -> topErrAny
+            is Number -> topErrAny.toInt() != 0
+            is String -> topErrAny.isNotBlank() && topErrAny != "0" && topErrAny != "false"
+            else -> false
+        }
+        val topErr = if (topErrOn) json.optString("msg").ifBlank { "FunPay не принял сообщение" } else null
         val noResponse = json.has("response") && (respAny == null || respAny == JSONObject.NULL || respAny == false)
-        return respErr ?: topErr ?: if (noResponse) "FunPay не принял сообщение" else null
+        val httpErr = if (httpCode >= 400) "FunPay ответил HTTP $httpCode" else null
+        return respErr ?: respUrl ?: topErr ?: httpErr ?: if (noResponse) "FunPay не принял сообщение" else null
     }
 
     /** Причина последней неудачной отправки (текст от FunPay), null если всё ушло. */
     @Volatile var lastSendError: String? = null
+    /** Последняя отправка могла дойти (5xx, тайм-аут, обрыв), а проверить по чату не удалось. */
+    @Volatile var lastSendMaybeSent: Boolean = false
+    /** Последняя неудача случилась до отправки (нет связи или входа): повтор позже безопасен. */
+    @Volatile var lastSendRetryable: Boolean = false
+
+    private enum class SendResult { OK, FAILED, CSRF, UNKNOWN }
 
     suspend fun sendMessage(nodeId: String, text: String, imageId: String? = null): Boolean {
-        val ok = sendMessageOnce(nodeId, text, imageId)
-        if (ok) return true
-        // csrf держим полчаса: если FunPay его отверг, берём свежий и пробуем ещё раз.
-        // Повторяем только при явном отказе по csrf, иначе сообщение могло уйти дважды.
-        val err = lastSendError ?: return false
-        cachedCsrf = null
-        if (!Regex("csrf|обнов|refresh|оновіть", RegexOption.IGNORE_CASE).containsMatchIn(err)) return false
-        return sendMessageOnce(nodeId, text, imageId)
+        lastSendMaybeSent = false
+        lastSendRetryable = false
+        var r = sendMessageOnce(nodeId, text, imageId)
+        if (r == SendResult.CSRF) {
+            // отказ из-за csrf: запрос не выполнялся, берём свежий csrf и пробуем ещё раз
+            cachedCsrf = null
+            r = sendMessageOnce(nodeId, text, imageId)
+        }
+        if (r == SendResult.UNKNOWN) {
+            // 5xx, тайм-аут или обрыв: сообщение могло уйти. Повторяем, только если его точно нет в чате.
+            val arrived = if (imageId == null && text.isNotBlank()) messageArrived(nodeId, text) else null
+            when (arrived) {
+                true -> { lastSendError = null; return true }
+                false -> {
+                    r = sendMessageOnce(nodeId, text, imageId)
+                    if (r == SendResult.UNKNOWN) { lastSendMaybeSent = true; return false }
+                }
+                null -> {
+                    lastSendMaybeSent = true
+                    lastSendError = "Не удалось узнать, дошло ли сообщение. Повторно не отправляю"
+                    LogManager.addLog("⚠️ $nodeId: ${lastSendError}")
+                    return false
+                }
+            }
+        }
+        return r == SendResult.OK
     }
 
-    private suspend fun sendMessageOnce(nodeId: String, text: String, imageId: String? = null): Boolean {
+    /** Есть ли наше сообщение среди последних в чате: true/false, null если проверить не удалось. */
+    private suspend fun messageArrived(nodeId: String, text: String): Boolean? = withContext(Dispatchers.IO) {
+        try {
+            val want = FptMark.strip(text).replace(Regex("\\s+"), " ").trim().lowercase().take(120)
+            if (want.isEmpty()) return@withContext null
+            val resp = api.getChatHistory(
+                url = "https://funpay.com/chat/history?node=$nodeId&last_message=999999999999999999",
+                cookie = getCookieString(), userAgent = userAgent, xRequestedWith = "XMLHttpRequest"
+            )
+            if (!resp.isSuccessful) return@withContext null
+            val body = readBodySilent(resp)
+            val msgs = JSONObject(body).optJSONObject("chat")?.optJSONArray("messages") ?: return@withContext null
+            val me = cachedCsrf?.second
+            for (i in maxOf(0, msgs.length() - 15) until msgs.length()) {
+                val m = msgs.optJSONObject(i) ?: continue
+                if (me != null && m.optString("author") != me) continue
+                val t = Jsoup.parse(m.optString("html")).text().let { FptMark.strip(it) }
+                    .replace(Regex("\\s+"), " ").trim().lowercase()
+                if (t.contains(want)) return@withContext true
+            }
+            false
+        } catch (_: Exception) { null }
+    }
+
+    private suspend fun sendMessageOnce(nodeId: String, text: String, imageId: String? = null): SendResult {
         val appData = getCsrfAndId() ?: run {
             lastSendError = "Нет связи с FunPay или слетел вход в аккаунт"
-            return false
+            lastSendRetryable = true
+            return SendResult.FAILED
         }
         val (csrf, _) = appData
         return try {
@@ -2210,20 +2315,40 @@ ${if (reviewTextLine.isNotEmpty()) "$reviewTextLine\n" else ""}
                 cookie = getCookieString(), userAgent = userAgent, request = requestJson.toString(), csrfToken = csrf, objects = "[]"
             )
             updateSession(resp)
+            val code = resp.code()
             val body = readBodySilent(resp)
-            val errText = runnerSendError(body)
-            val success = errText == null
+            // 5xx: запрос мог выполниться; не JSON при 200: непонятно, ушло ли
+            if (code >= 500 || (code in 200..299 && runCatching { JSONObject(body) }.isFailure)) {
+                lastSendError = "FunPay ответил ${if (code >= 500) "HTTP $code" else "не JSON"}"
+                LogManager.addLog("⚠️ Сообщение ($nodeId): $lastSendError, проверяю чат")
+                return SendResult.UNKNOWN
+            }
+            if (code == 429) {
+                lastSendError = "FunPay просит подождать (429)"
+                lastSendRetryable = true
+                return SendResult.FAILED
+            }
+            val errText = runnerSendError(body, code)
             lastSendError = errText
-            if (!success) LogManager.addLog("❌ Сообщение не отправлено ($nodeId): $errText")
-            if (success && text.isNotEmpty()) {
+            if (errText != null) {
+                LogManager.addLog("❌ Сообщение не отправлено ($nodeId): $errText")
+                val csrfRefused = code == 400 || Regex("csrf|обнов|refresh|оновіть", RegexOption.IGNORE_CASE).containsMatchIn(errText)
+                return if (csrfRefused) SendResult.CSRF else SendResult.FAILED
+            }
+            if (text.isNotEmpty()) {
                 lastOutgoingMessages[nodeId] = FptMark.strip(text).trim()
                 persistOutgoing(context)
             }
-            success
+            SendResult.OK
+        } catch (e: java.io.IOException) {
+            // тайм-аут или обрыв: запрос мог дойти до FunPay
+            LogManager.addLog("⚠️ Ошибка связи при отправке ($nodeId): ${e.message}")
+            lastSendError = "Нет связи: ${e.message ?: "обрыв"}"
+            SendResult.UNKNOWN
         } catch (e: Exception) {
             LogManager.addLog("❌ Ошибка отправки: ${e.message}")
-            lastSendError = "Не удалось отправить: ${e.message ?: "ошибка сети"}"
-            false
+            lastSendError = "Не удалось отправить: ${e.message ?: "ошибка"}"
+            SendResult.FAILED
         }
     }
 
@@ -2336,6 +2461,8 @@ ${if (reviewTextLine.isNotEmpty()) "$reviewTextLine\n" else ""}
         val baseInterval = getRaiseInterval()
         val fixedInterval = (baseInterval * multiplier).toLong() * 60 * 1000L
         val now = System.currentTimeMillis()
+        // после сбоя (профиль не загрузился, сеть) ждём растущую паузу в любом режиме
+        if (now < rp.getLong("raise_error_until", 0L)) return
 
         if (!smartMode) {
             if (now - lastRun < fixedInterval) return
@@ -2348,16 +2475,27 @@ ${if (reviewTextLine.isNotEmpty()) "$reviewTextLine\n" else ""}
             // после сетевой ошибки поднятия ждём 5 минут, а не повторяем каждые 20 секунд
             if (now < rp.getLong("raise_error_until", 0L)) return
         }
+        // бан или нерабочий ключ: ничего не загружаем, даже главную
+        if (isAccountPaused()) return
         rp.edit().putLong("last_raise_time", now).apply()
 
         try {
-            if (nodeToGameMap.isEmpty()) updateGameData()
             val authData = getCsrfAndId() ?: return
             val userId = authData.second
+            updateGameData()
 
             val profileResponse = api.getUserProfile(userId, getCookieString(), userAgent)
             updateSession(profileResponse)
             val html = readBodySilent(profileResponse)
+            // 429/5xx: профиль не загрузился. Сроки поднятия не трогаем, повтор с растущей паузой.
+            if (!profileResponse.isSuccessful || profileResponse.raw().request.url.encodedPath.contains("/account/")) {
+                val fails = rp.getInt("raise_fail_count", 0) + 1
+                rp.edit().putInt("raise_fail_count", fails)
+                    .putLong("raise_error_until", System.currentTimeMillis() + minOf(5 * 60_000L shl minOf(fails - 1, 4), 2 * 3600_000L)).apply()
+                LogManager.addLog("⚠️ Поднятие: профиль ответил HTTP ${profileResponse.code()}, повторю позже")
+                return
+            }
+            rp.edit().putInt("raise_fail_count", 0).apply()
 
             if (isCloudflare(html)) {
                 LogManager.addLog("⛔ CF Block (Profile)")
@@ -2373,10 +2511,10 @@ ${if (reviewTextLine.isNotEmpty()) "$reviewTextLine\n" else ""}
                 if (link.isBlank()) continue
                 if (link.contains("/chips/")) { chipsCount++; continue }
                 val nodeId = Regex("""/lots/(\d+)""").find(link)?.groupValues?.get(1)?.toIntOrNull() ?: continue
-                var gameId = div.attr("data-game-id").toIntOrNull()
-                if (gameId == null) gameId = nodeToGameMap[nodeId]
+                // игра по каталогу: у вариантов игры свои game_id (на странице у всех вариантов id первого)
+                var gameId = nodeToGameMap[nodeId]
                 if (gameId == null) {
-                    updateGameData()
+                    updateGameData(force = true)
                     gameId = nodeToGameMap[nodeId]
                 }
                 if (gameId == null) {
@@ -2397,7 +2535,8 @@ ${if (reviewTextLine.isNotEmpty()) "$reviewTextLine\n" else ""}
                 val nodeIds = entry.first
                 val title = entry.second
                 if (nodeIds.isEmpty()) continue
-                if (smartMode && SmartRaise.isCoolingDown(rp, gameId)) {
+                // и в ручном режиме не стучимся в игру, у которой не истёк wait FunPay
+                if (SmartRaise.isCoolingDown(rp, gameId)) {
                     skippedCooldown++
                     continue
                 }
@@ -2496,15 +2635,25 @@ ${if (reviewTextLine.isNotEmpty()) "$reviewTextLine\n" else ""}
             }
 
             val (csrf, userId) = authData
-
-            repeat(2) { attempt ->
+            // после сбоя runner ждём растущую паузу (от 5 с до 5 минут) и отдаём сохранённый список
+            if (System.currentTimeMillis() < runnerFailUntil) return if (chatsUserId == userId) lastChatList else emptyList()
+            // сервис и экран: один опрос. Если список получили только что, второй запрос не шлём.
+            chatsMutex.lock()
+            try {
+              if (chatsUserId == userId && System.currentTimeMillis() - chatsFetchedAt < 2500L) return lastChatList
+              run {
                 try {
                     // Тег из прошлого ответа: если список чатов не менялся, FunPay не присылает его
                     // заново, и мы берём сохранённый. Раз в 10 минут на всякий случай берём целиком.
                     val now0 = System.currentTimeMillis()
                     val full = chatsHtml == null || chatsUserId != userId || now0 - chatsFullAt > 10 * 60_000L
                     val tagToSend = if (full) "" else chatsTag
-                    val objects = "[{\"type\":\"chat_bookmarks\",\"id\":\"$userId\",\"tag\":\"$tagToSend\",\"data\":false}]"
+                    if (eventsUserId != userId) {
+                        eventsUserId = userId; eventsTag = ""; eventsPending = null; eventsDead = false; eventsFails = 0; eventsRetryAt = 0L
+                    }
+                    // events: при старте пустой тег, дальше тег из последнего дочитанного чтения ленты
+                    val eventsObj = if (eventsDead) "" else ",{\"type\":\"events\",\"id\":\"$userId\",\"tag\":\"$eventsTag\"}"
+                    val objects = "[{\"type\":\"chat_bookmarks\",\"id\":\"$userId\",\"tag\":\"$tagToSend\",\"data\":false}$eventsObj]"
 
                     val response = withContext(Dispatchers.IO) {
                         api.runnerGet(
@@ -2518,8 +2667,11 @@ ${if (reviewTextLine.isNotEmpty()) "$reviewTextLine\n" else ""}
 
                     updateSession(response)
                     val jsonStr = readBodySilent(response)
+                    if (response.code() == 429 || response.code() >= 500) {
+                        runnerFailed("HTTP ${response.code()}")
+                        return if (chatsUserId == userId) lastChatList else emptyList()
+                    }
 
-                    
                     if (jsonStr.contains("account-blocked-box")) {
                         val doc = Jsoup.parse(jsonStr)
                         val reason = doc.select(".account-blocked-box p").joinToString("\n\n") { it.text() }
@@ -2530,23 +2682,20 @@ ${if (reviewTextLine.isNotEmpty()) "$reviewTextLine\n" else ""}
                     }
 
                     if (jsonStr.isEmpty() || jsonStr == "null") {
-                        if (attempt < 1) {
-                            delay(2000)
-                            return@repeat
-                        }
-                        return emptyList()
+                        runnerFailed("пустой ответ")
+                        return if (chatsUserId == userId) lastChatList else emptyList()
                     }
 
                     val json = JSONObject(jsonStr)
 
-                    if (json.optBoolean("error", false)) {
-                        LogManager.addLog("❌ Runner вернул ошибку, если это повторится, покажите разработчику: ${json.optString("msg", "unknown")}")
-                        if (attempt < 1) {
-                            delay(2000)
-                            cachedCsrf = null
-                            return@repeat
-                        }
-                        return emptyList()
+                    val errAny = json.opt("error")
+                    val errOn = (errAny is Boolean && errAny) || (errAny is Number && errAny.toInt() != 0)
+                    if (errOn || response.code() >= 400) {
+                        LogManager.addLog("❌ Runner вернул ошибку: ${json.optString("msg", "HTTP ${response.code()}")}")
+                        // csrf сбрасываем только при отказе из-за csrf (HTTP 400)
+                        if (response.code() == 400) cachedCsrf = null
+                        runnerFailed("error")
+                        return if (chatsUserId == userId) lastChatList else emptyList()
                     }
 
                     val objectsArray = json.optJSONArray("objects") ?: org.json.JSONArray()
@@ -2557,6 +2706,14 @@ ${if (reviewTextLine.isNotEmpty()) "$reviewTextLine\n" else ""}
                     var unavailable = false
                     for (i in 0 until objectsArray.length()) {
                         val obj = objectsArray.optJSONObject(i) ?: continue
+                        if (obj.optString("type") == "events" && obj.optString("id") == userId) {
+                            when (obj.opt("data")) {
+                                // лента недоступна в этой сессии: больше не запрашиваем, вход перепроверится
+                                false -> { eventsDead = true; eventsTag = ""; eventsPending = null; cachedCsrf = null }
+                                // есть новые события; пока прошлое чтение не закончено, тег не трогаем
+                                true -> if (eventsPending == null) eventsPending = obj.optString("tag")
+                            }
+                        }
                         if (obj.optString("type") == "chat_bookmarks" && obj.optString("id") == userId) {
                             val d = obj.opt("data")
                             if (d is JSONObject) { freshHtml = d.optString("html"); freshTag = obj.optString("tag") }
@@ -2591,14 +2748,8 @@ ${if (reviewTextLine.isNotEmpty()) "$reviewTextLine\n" else ""}
 
 
                                 val lastSent = lastOutgoingMessages[chatId]
-                                if (lastSent != null && lastSent != "__image__") {
-
-                                    val isTruncated = lastMsgText.endsWith("...")
-                                    val cleanMsg = lastMsgText.replace("...", "").trim().lowercase()
-                                    val cleanSent = lastSent.trim().lowercase()
-                                    if (cleanSent == cleanMsg || (isTruncated && cleanSent.startsWith(cleanMsg))) {
-                                        isUnread = false
-                                    }
+                                if (lastSent != null && lastSent != "__image__" && isOwnPreview(lastMsgText, lastSent)) {
+                                    isUnread = false
                                 }
 
                                 list.add(ChatItem(
@@ -2607,7 +2758,9 @@ ${if (reviewTextLine.isNotEmpty()) "$reviewTextLine\n" else ""}
                                     lastMessage = lastMsgText,
                                     isUnread = isUnread,
                                     avatarUrl = photoUrl,
-                                    date = item.select("div.contact-item-time").text()
+                                    date = item.select("div.contact-item-time").text(),
+                                    nodeMsg = item.attr("data-node-msg").toLongOrNull(),
+                                    nodeName = item.attr("data-name").takeIf { it.isNotBlank() }
                                 ))
                             }
                         }
@@ -2617,21 +2770,17 @@ ${if (reviewTextLine.isNotEmpty()) "$reviewTextLine\n" else ""}
                     if (freshTag != null) chatsTag = freshTag ?: ""
                     chatsUserId = userId
                     if (full && freshHtml != null) chatsFullAt = now0
+                    runnerFailCount = 0; runnerFailUntil = 0L
+                    lastChatList = list
+                    chatsFetchedAt = System.currentTimeMillis()
                     return list
 
-                } catch (e: java.net.SocketTimeoutException) {
-                    if (attempt < 1) {
-                        delay(3000)
-                    }
                 } catch (e: Exception) {
-                    e.printStackTrace()
-                    if (attempt < 1) {
-                        delay(2000)
-                    }
+                    runnerFailed(e.message ?: e.javaClass.simpleName)
                 }
-            }
+            } } finally { chatsMutex.unlock() }
 
-            emptyList()
+            if (chatsUserId == userId) lastChatList else emptyList()
 
         } catch (e: Exception) {
             e.printStackTrace()
@@ -2653,6 +2802,11 @@ ${if (reviewTextLine.isNotEmpty()) "$reviewTextLine\n" else ""}
 
             val doc = Jsoup.parse(html)
             val messageElements = doc.select(".chat-message-list .chat-msg-item")
+            // имя чата (users-1-2) нужно, чтобы дальше получать новые сообщения через runner
+            doc.selectFirst(".chat[data-name]")?.attr("data-name")?.takeIf { it.isNotBlank() }?.let {
+                chatNodeNames[chatId] = it
+                chatNodeTags.remove(it)
+            }
 
             val resultList = mutableListOf<MessageItem>()
             var currentAuthor = "Unknown"
@@ -2736,6 +2890,81 @@ ${if (reviewTextLine.isNotEmpty()) "$reviewTextLine\n" else ""}
             e.printStackTrace()
             return@withContext emptyList()
         }
+    }
+
+    private val chatNodeNames = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val chatNodeTags = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /**
+     * Новые сообщения открытого чата через runner (объект chat_node с именем чата, тегом из прошлого
+     * ответа и last_message), без загрузки всей страницы чата каждые 3 секунды.
+     * Пустой список: новых нет. null: runner этот чат не отдаёт, нужно загрузить страницу.
+     */
+    suspend fun pollChatNode(chatId: String, last: MessageItem?): List<MessageItem>? = withContext(Dispatchers.IO) {
+        val (csrf, myUserId) = getCsrfAndId() ?: return@withContext emptyList()
+        val name = if (!chatId.all { it.isDigit() }) chatId else chatNodeNames[chatId] ?: return@withContext null
+        val lastId = last?.id?.toLongOrNull() ?: 0L
+        val tag = chatNodeTags[name] ?: ""
+        try {
+            val obj = JSONObject().put("type", "chat_node").put("id", name).put("tag", tag)
+                .put("data", JSONObject().put("node", name).put("last_message", lastId).put("content", ""))
+            val resp = api.runnerGet(cookie = getCookieString(), userAgent = userAgent,
+                objects = org.json.JSONArray().put(obj).toString(), request = "false", csrfToken = csrf)
+            updateSession(resp)
+            if (!resp.isSuccessful) return@withContext emptyList()
+            val arr = JSONObject(readBodySilent(resp)).optJSONArray("objects") ?: return@withContext emptyList()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                if (o.optString("type") != "chat_node" || o.optString("id") != name) continue
+                val d = o.opt("data")
+                if (d !is JSONObject) { chatNodeTags.remove(name); return@withContext null }
+                chatNodeTags[name] = o.optString("tag")
+                val msgs = d.optJSONArray("messages") ?: return@withContext emptyList()
+                return@withContext parseHistoryFragments(msgs, myUserId, last).filter { (it.id.toLongOrNull() ?: 0L) > lastId }
+            }
+            emptyList()
+        } catch (_: Exception) { emptyList() }
+    }
+
+    /** Разбор сообщений из JSON (history и runner): автор берётся из шапки или из прошлого сообщения. */
+    private fun parseHistoryFragments(arr: org.json.JSONArray, myUserId: String, prev: MessageItem?): List<MessageItem> {
+        val out = mutableListOf<MessageItem>()
+        var author = prev?.author ?: "Unknown"
+        var authorId = prev?.authorId ?: ""
+        var time = prev?.time ?: ""
+        var avatar = prev?.authorAvatarUrl
+        for (i in 0 until arr.length()) {
+            val m = arr.optJSONObject(i) ?: continue
+            val item = Jsoup.parseBodyFragment(m.optString("html")).selectFirst(".chat-msg-item") ?: continue
+            val id = item.attr("id").removePrefix("message-").ifEmpty { m.optString("id") }
+            item.selectFirst(".media-left .avatar-photo img")?.attr("src")?.takeIf { it.isNotEmpty() }?.let {
+                avatar = if (it.startsWith("/")) "https://funpay.com$it" else it
+            }
+            val link = item.selectFirst(".chat-msg-author-link")
+            val rawAuthor = m.optString("author")
+            if (link != null) {
+                author = link.text().trim()
+                authorId = link.attr("href").substringAfter("/users/").substringBefore("/").trim()
+            } else if (rawAuthor.isNotEmpty() && rawAuthor != "0") {
+                authorId = rawAuthor
+            } else item.selectFirst(".media-user-name")?.ownText()?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                author = it; authorId = "0"
+            }
+            item.selectFirst(".chat-msg-date")?.let { time = it.attr("title").ifEmpty { it.text() } }
+            val textEl = item.selectFirst(".chat-msg-text")
+            val text = textEl?.let {
+                val withBreaks = it.html().replace("(?i)<br[^>]*>".toRegex(), "\n").replace("(?i)</p>".toRegex(), "\n")
+                org.jsoup.Jsoup.clean(withBreaks, org.jsoup.safety.Safelist.none()).trim()
+            } ?: ""
+            val img = item.selectFirst(".chat-img-link")?.attr("href")?.let { if (it.startsWith("/")) "https://funpay.com$it" else it }
+            val isMe = authorId == myUserId
+            if (!isMe && FptMark.has(text)) FptMark.markUser(authorId)
+            if (text.isNotEmpty() || img != null) out.add(MessageItem(
+                id = id, author = author, text = FptMark.strip(text), isMe = isMe, time = time, imageUrl = img,
+                badge = item.selectFirst(".chat-msg-author-label")?.text(), authorId = authorId.ifBlank { null }, authorAvatarUrl = avatar
+            ))
+        }
+        return out
     }
 
     suspend fun fetchOlderMessages(chatId: String, beforeMessageId: String): List<MessageItem> = withContext(Dispatchers.IO) {
@@ -3108,7 +3337,14 @@ ${if (reviewTextLine.isNotEmpty()) "$reviewTextLine\n" else ""}
     // токен страницы после последнего загруженного заказа: с него сбор продолжается,
     // если прошлый раз прервался (сеть, 429, закрыли экран)
     @Volatile private var salesTailToken: String? = null
+    @Volatile private var salesOwnerKey: String = ""
     private val salesMutex = kotlinx.coroutines.sync.Mutex()
+    private fun resetSalesCache(owner: String = "") {
+        salesLive.value = emptyList()
+        isSalesFullLoaded = false
+        salesTailToken = null
+        salesOwnerKey = owner
+    }
 
     /**
      * Единственный загрузчик истории продаж. Раньше её качали сразу три места (профиль,
@@ -3120,6 +3356,9 @@ ${if (reviewTextLine.isNotEmpty()) "$reviewTextLine\n" else ""}
      */
     suspend fun syncSales(): Boolean = salesMutex.withLock {
         withContext(Dispatchers.IO) {
+            // история продаж своя у каждого аккаунта: сменился аккаунт - собираем заново
+            val owner = FpCookieStore.keyFor(getGoldenKey())
+            if (salesOwnerKey != owner) resetSalesCache(owner)
             val buf = cachedSales.toMutableList()
             val known = buf.mapTo(HashSet()) { it.orderId }
 
@@ -3675,15 +3914,7 @@ ${if (reviewTextLine.isNotEmpty()) "$reviewTextLine\n" else ""}
 
 
                 val lastSelf = FunPayRepository.lastOutgoingMessages[chat.id]
-                var isSelfMessage = false
-                if (lastSelf != null) {
-                    val cleanIncoming = lastMessageText.replace("...", "").trim()
-                    val cleanSelf = lastSelf.trim()
-
-                    if (cleanIncoming.equals(cleanSelf, ignoreCase = true)) {
-                        isSelfMessage = true
-                    }
-                }
+                val isSelfMessage = lastSelf != null && isOwnPreview(lastMessageText, lastSelf)
 
                 if (isSelfMessage) continue
 
@@ -3771,8 +4002,11 @@ ${if (reviewTextLine.isNotEmpty()) "$reviewTextLine\n" else ""}
 
                     val cmd = commands.find { commandObj -> commandMatches(incomingRaw, commandObj) }
 
+                    // страницу чата грузим, только если в чате появилось новое сообщение (data-node-msg)
+                    if (cmd != null && chat.nodeMsg != null && commandSeenNodeMsg(chat.id) == chat.nodeMsg) continue
                     if (cmd != null) {
                         val now = System.currentTimeMillis()
+                        chat.nodeMsg?.let { setCommandSeenNodeMsg(chat.id, it) }
 
 
 
@@ -3796,7 +4030,7 @@ ${if (reviewTextLine.isNotEmpty()) "$reviewTextLine\n" else ""}
                             recentCommandKeys.entries.removeAll { now - it.value > 10 * 60 * 1000L }
                             lastCommandKeyCleanup = now
                         }
-                        if (recentCommandKeys.containsKey(messageId)) continue
+                        if (recentCommandKeys.containsKey(messageId) || isCommandReplied(chat.id, messageId)) continue
 
                         
                         if (cmd.callMode) {
@@ -3826,6 +4060,7 @@ ${if (reviewTextLine.isNotEmpty()) "$reviewTextLine\n" else ""}
                                 sendWithOptionalImage(chat.id, formattedAutoReply, cmd.imageUri, cmd.imageFirst)
                                 if (getReadMarkSettings().markAfterAutoReply) markChatAsRead(chat.id)
                             }
+                            markCommandReplied(chat.id, messageId)
                             recentCommandKeys[messageId] = now
                             kotlinx.coroutines.delay(1500)
                             continue
@@ -3836,9 +4071,15 @@ ${if (reviewTextLine.isNotEmpty()) "$reviewTextLine\n" else ""}
                         val success = sendWithOptionalImage(chat.id, formattedResponse, cmd.imageUri, cmd.imageFirst)
 
                         if (success) {
+                            markCommandReplied(chat.id, messageId)
                             recentCommandKeys[messageId] = now
                             if (getReadMarkSettings().markAfterAutoReply) markChatAsRead(chat.id)
                             kotlinx.coroutines.delay(1500)
+                        } else if (!lastSendRetryable) {
+                            // отклонено (например, текст слишком длинный) или неизвестно, дошло ли: не повторяем
+                            markCommandReplied(chat.id, messageId)
+                            recentCommandKeys[messageId] = now
+                            if (lastSendError != null) LogManager.addLog("⛔ Ответ на команду '${cmd.trigger}' не отправлен: $lastSendError")
                         }
                     }
 
@@ -3847,6 +4088,17 @@ ${if (reviewTextLine.isNotEmpty()) "$reviewTextLine\n" else ""}
         } catch (e: Exception) {
             LogManager.addLog("❌ Ошибка checkAutoResponse: ${e.message}")
         }
+    }
+
+    /**
+     * Превью в списке чатов - наше последнее сообщение? Превью бывает обрезано без многоточия,
+     * а переводы строк в нём заменены пробелами, поэтому сравниваем без пробелов-переносов и по началу.
+     */
+    fun isOwnPreview(preview: String, sent: String): Boolean {
+        val norm = { s: String -> FptMark.strip(s).replace("...", "").replace("…", "").replace(Regex("\\s+"), " ").trim().lowercase() }
+        val p = norm(preview); val s = norm(sent)
+        if (p.isEmpty() || s.isEmpty()) return false
+        return p == s || (p.length >= 12 && s.startsWith(p))
     }
 
     suspend fun checkGreetings(chats: List<ChatItem>) {
@@ -3923,6 +4175,10 @@ ${if (reviewTextLine.isNotEmpty()) "$reviewTextLine\n" else ""}
                 cacheChanged = true
                 if (getReadMarkSettings().markAfterGreeting) markChatAsRead(chat.id)
                 kotlinx.coroutines.delay(1500)
+            } else if (!lastSendRetryable) {
+                // FunPay отклонил приветствие или неизвестно, дошло ли: на каждом проходе не повторяем
+                cache[chat.id] = currentTime
+                cacheChanged = true
             }
         }
 
@@ -4002,6 +4258,116 @@ ${if (reviewTextLine.isNotEmpty()) "$reviewTextLine\n" else ""}
     }
 
     private val orderPartiesCache = java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
+
+    /** Лента событий работает: runner её отдаёт и последнее чтение прошло без ошибок. */
+    fun eventsFeedActive(): Boolean = !eventsDead && eventsFails == 0 && eventsUserId.isNotEmpty() &&
+        prefs.getString("events_cursor_$eventsUserId", null) != null
+
+    private fun eventsPage(after: String?): JSONObject {
+        val url = if (after == null) "https://funpay.com/api/events/get"
+            else "https://funpay.com/api/events/get?after=" + java.net.URLEncoder.encode(after, "UTF-8")
+        val req = Request.Builder().url(url)
+            .header("Cookie", getCookieString())
+            .header("User-Agent", userAgent)
+            .header("Accept", "application/json")
+            .build()
+        repoClient.newCall(req).execute().use { r ->
+            if (r.code != 200) throw java.io.IOException("events HTTP ${r.code}")
+            val json = JSONObject(r.body?.string().orEmpty())
+            if (json.optString("status") != "SUCCESS") throw java.io.IOException("events: неуспешный ответ")
+            return json.optJSONObject("data") ?: throw java.io.IOException("events: нет data")
+        }
+    }
+
+    /**
+     * Чтение ленты событий (GET /api/events/get), только когда runner вернул events с data: true.
+     * Курсор хранится на устройстве для каждого аккаунта; сохраняется после обработки страницы.
+     * Тег events из того ответа runner отправляется дальше только после того, как прочитаны все страницы.
+     * При ошибке растущая пауза и повтор с последнего сохранённого курсора.
+     * handle получает события заказов (order.*) одной страницы.
+     */
+    suspend fun processOrderEvents(handle: suspend (List<JSONObject>) -> Unit) {
+        val pending = eventsPending ?: return
+        if (eventsDead || System.currentTimeMillis() < eventsRetryAt || isAccountPaused()) return
+        val uid = eventsUserId.ifEmpty { return }
+        val key = "events_cursor_$uid"
+        val known = setOf("order.paid", "order.closed", "order.refunded", "order.partially_refunded", "order.reopened")
+        try {
+            var cursor = prefs.getString(key, null)
+            if (cursor == null) {
+                // первый запуск: лента включается и отдаёт курсор на текущем конце
+                cursor = withContext(Dispatchers.IO) { eventsPage(null) }.getString("next_cursor")
+                prefs.edit().putString(key, cursor).apply()
+            }
+            for (page in 0 until 50) {
+                val d = withContext(Dispatchers.IO) { eventsPage(cursor) }
+                val next = d.getString("next_cursor")
+                if (d.optBoolean("cursor_expired")) {
+                    cursor = next
+                    prefs.edit().putString(key, cursor).apply()
+                    continue
+                }
+                val arr = d.optJSONArray("events") ?: JSONArray()
+                val events = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+                    .filter { it.optString("type") in known && it.optJSONObject("order")?.optString("order_uid").orEmpty().isNotEmpty() }
+                if (events.isNotEmpty()) handle(events)
+                cursor = next
+                prefs.edit().putString(key, cursor).apply()
+                if (!d.optBoolean("has_more")) break
+                kotlinx.coroutines.delay(1500L + (0..500).random())
+            }
+            if (eventsUserId == uid) { eventsTag = pending; eventsPending = null }
+            eventsFails = 0; eventsRetryAt = 0L
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            eventsFails = minOf(eventsFails + 1, 7)
+            eventsRetryAt = System.currentTimeMillis() + backoffMs(eventsFails)
+            LogManager.addLogDebug("Лента событий: ${e.message}")
+        }
+    }
+
+    /**
+     * События заказов как служебные сообщения в чатах ("Покупатель X оплатил заказ #…"): по ним
+     * работают автовыдача, напоминания и ответы на подтверждение. Только свои продажи; данные заказа
+     * из POST /api/orders/get, чат тот же, что в списке чатов (по data-name).
+     */
+    suspend fun orderEventChats(events: List<JSONObject>, chats: List<ChatItem>): List<ChatItem> = withContext(Dispatchers.IO) {
+        val wanted = events.filter {
+            it.optJSONObject("order")?.optString("role") == "seller" &&
+                (it.optString("type") == "order.paid" || it.optString("type") == "order.closed")
+        }
+        if (wanted.isEmpty()) return@withContext emptyList()
+        val out = mutableListOf<ChatItem>()
+        for (chunk in wanted.map { it.getJSONObject("order").getString("order_uid") }.distinct().chunked(10)) {
+            val payload = JSONObject().put("order_uids", JSONArray(chunk)).put("include", JSONArray().put("users"))
+            val req = Request.Builder()
+                .url("https://funpay.com/api/orders/get")
+                .post(payload.toString().toRequestBody("application/json".toMediaTypeOrNull()))
+                .header("Cookie", getCookieString())
+                .header("User-Agent", userAgent)
+                .header("Accept-Language", "ru")
+                .build()
+            val data = repoClient.newCall(req).execute().use { r ->
+                if (r.code != 200) throw java.io.IOException("orders HTTP ${r.code}")
+                JSONObject(r.body?.string().orEmpty()).optJSONObject("data") ?: JSONObject()
+            }
+            for (e in wanted) {
+                val uid = e.getJSONObject("order").getString("order_uid")
+                if (uid !in chunk) continue
+                val o = data.optJSONObject(uid) ?: continue
+                if (o.optString("role") != "seller") continue
+                val paid = e.optString("type") == "order.paid"
+                if (paid && o.optString("status") != "paid") continue
+                val node = o.optJSONObject("chat")?.optString("node_name").orEmpty()
+                val chat = chats.firstOrNull { it.nodeName == node } ?: continue
+                val buyer = o.optJSONObject("buyer")?.optString("name").orEmpty().ifEmpty { chat.username }
+                val text = if (paid) "Покупатель $buyer оплатил заказ #$uid." else "Покупатель $buyer подтвердил успешное выполнение заказа #$uid."
+                out += chat.copy(lastMessage = text, isUnread = true)
+            }
+        }
+        out
+    }
 
     /**
      * Покупатель и продавец заказа (userId) — через JSON API FunPay, как FunPay Cardinal
@@ -4920,70 +5286,47 @@ data class UserProfile(
     val registeredDate: String
 )
 
-suspend fun FunPayRepository.getSelfProfile(): UserProfile? {
-    return withContext(Dispatchers.IO) {
-        try {
-            val (csrf, userId) = getCsrfAndId() ?: return@withContext null
+suspend fun FunPayRepository.getSelfProfile(): UserProfile? = selfProfileFromApi(yearOnly = false)
 
-            val mainResponse = api.getMainPage(getGoldenKey()?.let { "golden_key=$it; PHPSESSID=${getPhpSessionId()}" } ?: "", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/109.0.0.0 Safari/537.36")
-            updateSession(mainResponse)
-            val mainHtml = mainResponse.body()?.string() ?: ""
-            val mainDoc = Jsoup.parse(mainHtml)
-
-            val balanceText = mainDoc.select(".badge-balance").text()
-            val activeSales = mainDoc.select(".badge-trade").text().toIntOrNull() ?: 0
-            val activePurchases = mainDoc.select(".badge-orders").text().toIntOrNull() ?: 0
-
-            val profileResponse = api.getUserProfile(userId, getGoldenKey()?.let { "golden_key=$it; PHPSESSID=${getPhpSessionId()}" } ?: "", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/109.0.0.0 Safari/537.36")
-            updateSession(profileResponse)
-            val profileHtml = profileResponse.body()?.string() ?: ""
-            val profileDoc = Jsoup.parse(profileHtml)
-
-            val username = profileDoc.select(".user-link-dropdown .user-link-name").first()?.text()?.trim()
-                ?: profileDoc.select("div.media-user-name").first()?.text()
-                    ?.replace("Online", "")?.replace("Онлайн", "")?.trim()
-                ?: "Unknown"
-
-            val statusText = profileDoc.select(".media-user-status").text()
-            val isOnline = statusText.lowercase().contains("онлайн") || statusText.lowercase().contains("online")
-
-            var avatarUrl = "https://funpay.com/img/layout/avatar.png"
-            val avatarStyle = profileDoc.select(".avatar-photo, .profile-photo").attr("style")
-
-            if (avatarStyle.contains("url(")) {
-                avatarUrl = avatarStyle
-                    .substringAfter("url(")
-                    .substringBefore(")")
-                    .replace("\"", "")
-                    .replace("'", "")
-                if (avatarUrl.startsWith("/")) avatarUrl = "https://funpay.com$avatarUrl"
-            }
-
-            val rating = profileDoc.select(".rating-value .big").first()
-                ?.text()?.toDoubleOrNull() ?: 0.0
-
-            val reviewsCount = profileDoc.select(".rating-full-count a").first()
-                ?.text()
-                ?.filter { it.isDigit() }
-                ?.toIntOrNull() ?: 0
-
-            val regDate = profileDoc.select(".text-nowrap").lastOrNull()?.text() ?: ""
-
-            UserProfile(
-                id = userId,
-                username = username,
-                avatarUrl = avatarUrl,
-                isOnline = isOnline,
-                totalBalance = balanceText,
-                activeSales = activeSales,
-                activePurchases = activePurchases,
-                rating = rating,
-                reviewCount = reviewsCount,
-                registeredDate = regDate
-            )
-        } catch (e: Exception) {
-            null
-        }
+/**
+ * Свой профиль из GET /api/account/get (ник, аватар, баланс, рейтинг, отзывы, дата регистрации)
+ * и счётчиков заказов из runner. Главную страницу и страницу профиля больше не загружаем.
+ * Ответ account/get младше минуты берём из памяти.
+ */
+suspend fun FunPayRepository.selfProfileFromApi(yearOnly: Boolean): UserProfile? = withContext(Dispatchers.IO) {
+    try {
+        val (_, userId) = getCsrfAndId() ?: return@withContext null
+        val acc = freshAccountJson() ?: return@withContext null
+        val currency = acc.optString("currency").takeIf { it.isNotBlank() && it != "null" } ?: "RUB"
+        val amount = acc.optJSONObject("balances")?.optJSONObject(currency)?.optString("amount")?.toBigDecimalOrNull()
+        val sign = mapOf("RUB" to "₽", "USD" to "$", "EUR" to "€")[currency] ?: currency
+        val balanceText = amount?.let {
+            val sym = java.text.DecimalFormatSymbols(Locale("ru")).apply { groupingSeparator = ' '; decimalSeparator = ',' }
+            java.text.DecimalFormat("#,##0.##", sym).format(it) + " " + sign
+        } ?: ""
+        val avatar = acc.optJSONObject("avatar")?.let { it.optString("large_url").ifBlank { it.optString("small_url") } }
+            ?.takeIf { it.isNotBlank() } ?: "https://funpay.com/img/layout/avatar.png"
+        val created = acc.optString("created_at")
+        val regDate = runCatching {
+            val d = java.time.OffsetDateTime.parse(created).atZoneSameInstant(java.time.ZoneId.systemDefault())
+            if (yearOnly) "На сайте с ${d.year} года"
+            else d.format(java.time.format.DateTimeFormatter.ofPattern("d MMMM yyyy", Locale("ru")))
+        }.getOrDefault(if (yearOnly) "неизвестного" else "")
+        val counters = ordersCounters()
+        UserProfile(
+            id = userId,
+            username = acc.optString("username").ifBlank { "Unknown" },
+            avatarUrl = avatar,
+            isOnline = true,
+            totalBalance = balanceText,
+            activeSales = counters?.first ?: 0,
+            activePurchases = counters?.second ?: 0,
+            rating = acc.optDouble("rating", 0.0).takeIf { !it.isNaN() } ?: 0.0,
+            reviewCount = acc.optInt("review_count", 0),
+            registeredDate = regDate
+        )
+    } catch (e: Exception) {
+        null
     }
 }
 

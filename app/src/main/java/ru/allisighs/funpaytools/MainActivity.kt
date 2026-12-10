@@ -6098,9 +6098,19 @@ fun ChatDetailScreen(chatId: String, username: String, repository: FunPayReposit
         scope.launch {
             chatInfo = repository.getChatInfo(chatId)
         }
+        var pageLoadedAt = 0L
         while (true) {
             awaitForeground(lifecycleOwner)
-            messages = repository.getChatHistory(chatId)
+            // страницу чата грузим один раз при открытии, дальше новые сообщения приходят через runner
+            val fresh = if (pageLoadedAt == 0L) null else repository.pollChatNode(chatId, messages.lastOrNull())
+            if (fresh == null) {
+                if (System.currentTimeMillis() - pageLoadedAt > 60_000L) {
+                    messages = repository.getChatHistory(chatId)
+                    pageLoadedAt = System.currentTimeMillis()
+                }
+            } else if (fresh.isNotEmpty()) {
+                messages = (messages + fresh).distinctBy { it.id }
+            }
             val _otherUid = chatId.removePrefix("users-").split("-").firstOrNull() ?: ""
             parsedMessages = parseMessagesFromRepository(messages, repository, _otherUid)
             reconcilePending()

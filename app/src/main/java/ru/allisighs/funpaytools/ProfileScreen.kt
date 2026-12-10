@@ -341,8 +341,11 @@ object DynamicAvatarManager {
             job = CoroutineScope(Dispatchers.IO).launch {
                 while (isActive) {
                     try {
+                        // профиль не загрузился или аккаунт на паузе: аватарку не трогаем (раньше уходила с 0 отзывов)
+                        if (repository.isAccountPaused()) { delay(60_000); continue }
                         val profile = repository.getSelfProfileUpdated()
-                        val currentReviews = profile?.reviewCount ?: -1
+                        if (profile == null) { delay(60_000); continue }
+                        val currentReviews = profile.reviewCount
 
 
                         val freshJson = prefs.getString("settings", null)
@@ -637,11 +640,13 @@ fun rememberFunPayProfileState(repository: FunPayRepository): FunPayProfileState
     val context = LocalContext.current
     val st = remember { FunPayProfileState().apply { localSales = repository.cachedSales } }
     val accountKey = repository.getActiveAccount()?.id ?: "none"
-    // Заморозка по «Финансам» (продажи и покупки), обновляется раз в минуту
+    // Заморозка по «Финансам» (продажи и покупки), обновляется раз в минуту, пока приложение открыто
+    val profileLifecycle = androidx.compose.ui.platform.LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(accountKey) {
         st.frozenInfo = null
         while (true) {
-            repository.loadFrozenFunds()?.let { st.frozenInfo = it }
+            if (profileLifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) && !repository.isAccountPaused())
+                repository.loadFrozenFunds()?.let { st.frozenInfo = it }
             delay(60_000)
         }
     }
@@ -1783,45 +1788,4 @@ fun DonateEasterEggButton(theme: AppTheme) {
     }
 }
 
-suspend fun FunPayRepository.getSelfProfileUpdated(): UserProfile? {
-    return withContext(Dispatchers.IO) {
-        try {
-            val (csrf, userId) = getCsrfAndId() ?: return@withContext null
-            val mainResponse = api.getMainPage(getGoldenKey()?.let { "golden_key=$it; PHPSESSID=${getPhpSessionId()}" } ?: "", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/109.0.0.0 Safari/537.36")
-            val mainHtml = mainResponse.body()?.string() ?: ""
-            val mainDoc = Jsoup.parse(mainHtml)
-            val balanceText = mainDoc.select(".badge-balance").text()
-            val activeSales = mainDoc.select(".badge-trade").text().toIntOrNull() ?: 0
-            val activePurchases = mainDoc.select(".badge-orders").text().toIntOrNull() ?: 0
-
-            val profileResponse = api.getUserProfile(userId, getGoldenKey()?.let { "golden_key=$it; PHPSESSID=${getPhpSessionId()}" } ?: "", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/109.0.0.0 Safari/537.36")
-            updateSession(profileResponse)
-            val profileHtml = profileResponse.body()?.string() ?: ""
-            val profileDoc = Jsoup.parse(profileHtml)
-
-            val username = profileDoc.select(".user-link-dropdown .user-link-name").first()?.text()?.trim()
-                ?: profileDoc.select("div.media-user-name").first()?.text()?.replace("Online", "")?.replace("Онлайн", "")?.trim()
-                ?: "Unknown"
-
-            val statusText = profileDoc.select(".media-user-status").text()
-            val isOnline = statusText.lowercase().contains("онлайн") || statusText.lowercase().contains("online")
-
-            var avatarUrl = "https://funpay.com/img/layout/avatar.png"
-            val avatarStyle = profileDoc.select(".avatar-photo, .profile-photo").attr("style")
-            if (avatarStyle.contains("url(")) {
-                avatarUrl = avatarStyle.substringAfter("url(").substringBefore(")").replace("\"", "").replace("'", "")
-                if (avatarUrl.startsWith("/")) avatarUrl = "https://funpay.com$avatarUrl"
-            }
-
-            val rating = profileDoc.select(".rating-value .big").first()?.text()?.toDoubleOrNull() ?: 0.0
-            val reviewsCount = profileDoc.select(".rating-full-count a").first()?.text()?.filter { it.isDigit() }?.toIntOrNull() ?: 0
-
-            val regParam = profileDoc.select(".param-item").firstOrNull { it.text().contains("Дата регистрации") || it.text().contains("Registration") }
-            val regDateRaw = regParam?.select(".text-nowrap")?.first()?.text() ?: ""
-            val yearMatch = Regex("\\d{4}").find(regDateRaw)?.value
-            val regDate = if (yearMatch != null) "На сайте с $yearMatch года" else regDateRaw.substringBefore(",").ifBlank { "неизвестного" }
-
-            UserProfile(id = userId, username = username, avatarUrl = avatarUrl, isOnline = isOnline, totalBalance = balanceText, activeSales = activeSales, activePurchases = activePurchases, rating = rating, reviewCount = reviewsCount, registeredDate = regDate)
-        } catch (e: Exception) { null }
-    }
-}
+suspend fun FunPayRepository.getSelfProfileUpdated(): UserProfile? = selfProfileFromApi(yearOnly = true)

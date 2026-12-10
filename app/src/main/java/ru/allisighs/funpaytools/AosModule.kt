@@ -583,6 +583,7 @@ fun AosDisplayScreen(navController: NavController, repository: FunPayRepository,
         }
     }
 
+    val aodLifecycle = androidx.compose.ui.platform.LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(Unit) {
         
         withContext(Dispatchers.IO) {
@@ -592,6 +593,8 @@ fun AosDisplayScreen(navController: NavController, repository: FunPayRepository,
         }
 
         while (true) {
+            // пока приложение свёрнуто, экран AOD ничего не загружает
+            if (!aodLifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) { delay(3000); continue }
             try {
                 profile = repository.getSelfProfileUpdated()
                 unread = repository.getChats().count { it.isUnread }
@@ -611,23 +614,6 @@ fun AosDisplayScreen(navController: NavController, repository: FunPayRepository,
                 frozenSum = frozen
                 val total = profile?.totalBalance?.replace(Regex("[^0-9.,]"), "")?.replace(",", ".")?.toDoubleOrNull() ?: 0.0
                 activeSum = maxOf(0.0, total - frozen)
-            } catch (e: Exception) { }
-            delay(30000)
-        }
-    }
-
-    LaunchedEffect(Unit) {
-        withContext(Dispatchers.IO) { if (!repository.isSalesFullLoaded) { try { repository.syncSales() } catch (e: Exception) {} } }
-        while (true) {
-            try {
-                profile = repository.getSelfProfileUpdated(); unread = repository.getChats().count { it.isUnread }; val sales = repository.cachedSales; salesCount = sales.size
-                val currentMs = System.currentTimeMillis()
-                val frozen = repository.loadFrozenFunds()?.let { fi ->
-                    fi.sum(if (profile?.totalBalance?.contains("$") == true) "$" else if (profile?.totalBalance?.contains("€") == true) "€" else "₽")
-                } ?: sales.filter { it.status == "closed" }.mapNotNull { sale ->
-                    val saleTime = parseFunPayDateToMsLocal(sale.date); if (saleTime > 0) { val unlockTime = saleTime + 48L * 3600L * 1000L; if (currentMs < unlockTime) sale else null } else null
-                }.sumOf { it.priceValue }
-                frozenSum = frozen; val total = profile?.totalBalance?.replace(Regex("[^0-9.,]"), "")?.replace(",", ".")?.toDoubleOrNull() ?: 0.0; activeSum = max(0.0, total - frozen)
             } catch (e: Exception) { }
             delay(30000)
         }
